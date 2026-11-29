@@ -1,0 +1,117 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { Agenda, InMemoryNotificationChannel, toJobId } from 'agenda';
+import { SQLiteBackend } from '../src/SQLiteBackend.js';
+import { SQLiteJobLogger } from '../src/SQLiteJobLogger.js';
+import { SQLiteNotificationChannel } from '../src/SQLiteNotificationChannel.js';
+import { mockSQLite } from '../src/testing.js';
+import type { IMockSQLite } from '../src/testing.js';
+
+describe('SQLiteBackend', () => {
+  let sqlite: IMockSQLite;
+
+  beforeEach(async () => {
+    sqlite = await mockSQLite();
+  });
+
+  afterEach(async () => {
+    await sqlite.disconnect();
+  });
+
+  it('implements AgendaBackend with logger and notification channel', async () => {
+    const backend = new SQLiteBackend({
+      client: sqlite.client,
+      tableName: 'agenda_jobs',
+      logTableName: 'agenda_logs',
+      notificationTableName: 'agenda_notifications',
+    });
+    expect(backend.name).toBe('SQLite');
+    expect(backend.ownsConnection).toBe(false);
+    expect(backend.logger).toBeInstanceOf(SQLiteJobLogger);
+    expect(backend.notificationChannel).toBeInstanceOf(SQLiteNotificationChannel);
+    expect(backend.repository).toBeDefined();
+
+    await backend.connect();
+    expect(backend.repository).toBeDefined();
+    expect(backend.notificationChannel).toBeDefined();
+
+    const agenda = new Agenda({ backend });
+    expect(agenda).toBeDefined();
+    await agenda.ready;
+
+    await backend.disconnect();
+    expect(sqlite.client.closed).toBe(false);
+  });
+
+  it('owns connection when created from url', async () => {
+    const backend = new SQLiteBackend({ url: 'file::memory:?cache=shared' });
+    expect(backend.ownsConnection).toBe(true);
+    await backend.connect();
+    await backend.disconnect();
+  });
+
+  it('can disable built-in notifications', () => {
+    const backend = new SQLiteBackend({ client: sqlite.client, disableNotifications: true });
+    expect(backend.notificationChannel).toBeUndefined();
+  });
+
+  it('can use external notification channel', () => {
+    const channel = new InMemoryNotificationChannel();
+    const backend = new SQLiteBackend({ client: sqlite.client, notificationChannel: channel });
+    expect(backend.notificationChannel).toBe(channel);
+  });
+
+  it('does not inject a default notification source', async () => {
+    const backend = new SQLiteBackend({ client: sqlite.client, notificationTableName: 'agenda_notifications_source' });
+    await backend.connect();
+
+    const channel = backend.notificationChannel as SQLiteNotificationChannel;
+    await channel.publishState({
+      type: 'start',
+      jobId: toJobId('job-1'),
+      jobName: 'test',
+      timestamp: new Date(),
+    });
+
+    const rows = await sqlite.client.execute('SELECT payload FROM agenda_notifications_source');
+    expect(JSON.parse(String(rows.rows[0]?.payload)).source).toBeUndefined();
+    await backend.disconnect();
+  });
+
+  it('rejects auth tokens over plaintext URLs', () => {
+    expect(() => new SQLiteBackend({ url: 'http://example.com', authToken: 'secret' })).toThrow(/secure/);
+    expect(() => new SQLiteBackend({ url: 'ws://example.com', authToken: 'secret' })).toThrow(/secure/);
+  });
+
+  it('names the failing field when an auth URL is insecure', () => {
+    expect(
+      () =>
+        new SQLiteBackend({ url: 'libsql://example.turso.io', syncUrl: 'http://plain.example', authToken: 'secret' })
+    ).toThrow(/syncUrl/);
+    expect(() => new SQLiteBackend({ url: 'file:./jobs.db', authToken: 'secret' })).toThrow(/url/);
+  });
+
+  it('rejects auth tokens over plaintext sync URLs', async () => {
+    expect(
+      () =>
+        new SQLiteBackend({ url: 'libsql://example.turso.io', syncUrl: 'http://plain.example', authToken: 'secret' })
+    ).toThrow(/secure/);
+    expect(
+      () => new SQLiteBackend({ url: 'libsql://example.turso.io', syncUrl: 'ws://plain.example', authToken: 'secret' })
+    ).toThrow(/secure/);
+
+    const secure = new SQLiteBackend({
+      url: 'libsql://example.turso.io',
+      syncUrl: 'https://secure.example',
+      authToken: 'secret',
+    });
+    await secure.disconnect();
+  });
+
+  it('allows auth tokens over secure URLs and plaintext URLs without tokens', async () => {
+    const secure = new SQLiteBackend({ url: 'libsql://example.turso.io', authToken: 'secret' });
+    await secure.disconnect();
+
+    const local = new SQLiteBackend({ url: 'http://localhost:8080' });
+    await local.disconnect();
+  });
+});

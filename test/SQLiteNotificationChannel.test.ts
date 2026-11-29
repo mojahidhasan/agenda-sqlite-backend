@@ -1,0 +1,316 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { toJobId } from 'agenda';
+import type { JobNotification, JobStateNotification } from 'agenda';
+import { SQLiteNotificationChannel } from '../src/SQLiteNotificationChannel.js';
+import { mockSQLite } from '../src/testing.js';
+import type { IMockSQLite } from '../src/testing.js';
+
+async function waitFor(condition: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    if (condition()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error('timed out');
+}
+
+describe('SQLiteNotificationChannel', () => {
+  let sqlite: IMockSQLite;
+  let channel: SQLiteNotificationChannel;
+
+  beforeEach(async () => {
+    sqlite = await mockSQLite();
+    channel = new SQLiteNotificationChannel({
+      client: sqlite.client,
+      tableName: 'agenda_notifications',
+      channelName: 'agenda_jobs',
+      pollIntervalMs: 10,
+      source: 'sqlite',
+    });
+    await channel.connect();
+  });
+
+  afterEach(async () => {
+    await channel.disconnect();
+    await sqlite.disconnect();
+  });
+
+  it('publishes job notifications', async () => {
+    const received: JobNotification[] = [];
+    const unsubscribe = channel.subscribe((notification) => {
+      received.push(notification);
+    });
+
+    const notification: JobNotification = {
+      jobId: toJobId('job-1'),
+      jobName: 'test',
+      nextRunAt: new Date('2026-01-01T00:00:00.000Z'),
+      priority: 3,
+      timestamp: new Date('2026-01-01T00:00:00.000Z'),
+      source: 'test',
+    };
+
+    await channel.publish(notification);
+    await waitFor(() => received.length === 1);
+
+    expect(received[0].jobId.toString()).toBe('job-1');
+    expect(received[0].jobName).toBe('test');
+    expect(received[0].nextRunAt!.toISOString()).toBe('2026-01-01T00:00:00.000Z');
+    expect(received[0].priority).toBe(3);
+    expect(received[0].source).toBe('test');
+    expect(channel.state).toBe('connected');
+
+    unsubscribe();
+  });
+
+  it('publishes and subscribes to state notifications', async () => {
+    const received: JobStateNotification[] = [];
+    const unsubscribe = channel.subscribeState((notification) => {
+      received.push(notification);
+    });
+
+    const notification: JobStateNotification = {
+      type: 'progress',
+      jobId: toJobId('job-1'),
+      jobName: 'test',
+      timestamp: new Date('2026-01-01T00:00:00.000Z'),
+      source: 'test',
+      progress: 50,
+      retryAttempt: 1,
+      retryAt: new Date('2026-01-01T00:01:00.000Z'),
+      duration: 10,
+      lastRunAt: new Date('2026-01-01T00:00:00.000Z'),
+      lastFinishedAt: new Date('2026-01-01T00:00:10.000Z'),
+      failCount: 1,
+      error: 'nope',
+    };
+
+    await channel.publishState(notification);
+    await waitFor(() => received.length === 1);
+
+    expect(received[0].type).toBe('progress');
+    expect(received[0].progress).toBe(50);
+    expect(received[0].retryAttempt).toBe(1);
+    expect(received[0].retryAt!.toISOString()).toBe('2026-01-01T00:01:00.000Z');
+    expect(received[0].duration).toBe(10);
+    expect(received[0].lastRunAt!.toISOString()).toBe('2026-01-01T00:00:00.000Z');
+    expect(received[0].lastFinishedAt!.toISOString()).toBe('2026-01-01T00:00:10.000Z');
+    expect(received[0].failCount).toBe(1);
+    expect(received[0].error).toBe('nope');
+
+    unsubscribe();
+  });
+
+  it('redacts secrets in state notifications', async () => {
+    const received: JobStateNotification[] = [];
+    channel.subscribeState((notification) => {
+      received.push(notification);
+    });
+
+    await channel.publishState({
+      type: 'fail',
+      jobId: toJobId('job-1'),
+      jobName: 'test',
+      timestamp: new Date('2026-01-01T00:00:00.000Z'),
+      error: 'password=hunter2',
+    });
+    await waitFor(() => received.length === 1);
+
+    expect(received[0].error).toBe('password=[REDACTED]');
+  });
+
+  it('rejects malformed notification payloads', async () => {
+    const received: JobNotification[] = [];
+    const errors: Error[] = [];
+    channel.subscribe((notification) => {
+      received.push(notification);
+    });
+    channel.on('error', (error) => {
+      errors.push(error);
+    });
+
+    await sqlite.client.execute({
+      sql: 'INSERT INTO agenda_notifications (channel, kind, payload, created_at) VALUES (?, ?, ?, ?)',
+      args: ['agenda_jobs', 'job', '{"jobId":', Date.now()],
+    });
+
+    await waitFor(() => errors.length === 1);
+    expect(received).toHaveLength(0);
+  });
+
+  it('retries a notification when a subscriber throws', async () => {
+    const received: string[] = [];
+    const errors: Error[] = [];
+    channel.on('error', (error) => {
+      errors.push(error);
+    });
+    channel.subscribe((notification) => {
+      received.push(notification.jobId.toString());
+      if (received.length === 1) throw new Error('subscriber failed');
+    });
+
+    await channel.publish({
+      jobId: toJobId('retry-me'),
+      jobName: 'test',
+      nextRunAt: null,
+      priority: 0,
+      timestamp: new Date(),
+    });
+
+    await waitFor(() => received.length >= 2);
+    expect(received[0]).toBe('retry-me');
+    expect(received[1]).toBe('retry-me');
+    expect(errors.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('deletes expired notifications', async () => {
+    const retentionChannel = new SQLiteNotificationChannel({
+      client: sqlite.client,
+      tableName: 'agenda_notifications_retention',
+      channelName: 'agenda_jobs',
+      pollIntervalMs: 10,
+      retentionMs: 1,
+      cleanupIntervalMs: 0,
+    });
+    await retentionChannel.connect();
+
+    try {
+      await sqlite.client.execute({
+        sql: 'INSERT INTO agenda_notifications_retention (channel, kind, payload, created_at) VALUES (?, ?, ?, ?)',
+        args: [
+          'agenda_jobs',
+          'job',
+          JSON.stringify({
+            jobId: 'old-job',
+            jobName: 'old',
+            nextRunAt: null,
+            priority: 0,
+            timestamp: new Date(0).toISOString(),
+          }),
+          Date.now() - 60000,
+        ],
+      });
+
+      const received: JobNotification[] = [];
+      retentionChannel.subscribe((notification) => {
+        received.push(notification);
+      });
+      await retentionChannel.publish({
+        jobId: toJobId('new-job'),
+        jobName: 'new',
+        nextRunAt: null,
+        priority: 0,
+        timestamp: new Date(),
+      });
+      await waitFor(() => received.length >= 1);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      const result = await sqlite.client.execute('SELECT COUNT(*) as count FROM agenda_notifications_retention');
+      expect(Number(result.rows[0]?.count)).toBe(0);
+    } finally {
+      await retentionChannel.disconnect();
+    }
+  });
+
+  it('keeps undelivered notifications when retention expires', async () => {
+    const slowChannel = new SQLiteNotificationChannel({
+      client: sqlite.client,
+      tableName: 'agenda_notifications_slow',
+      channelName: 'agenda_jobs',
+      pollIntervalMs: 5,
+      pollBatchSize: 1,
+      retentionMs: 50,
+      cleanupIntervalMs: 0,
+      source: 'a',
+    });
+    let received = 0;
+    await slowChannel.connect();
+    slowChannel.subscribe(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      received++;
+    });
+
+    try {
+      for (let index = 0; index < 3; index++) {
+        await slowChannel.publish({
+          jobId: toJobId(`job-${index}`),
+          jobName: 'slow',
+          nextRunAt: null,
+          priority: 0,
+          timestamp: new Date(),
+        });
+      }
+      await waitFor(() => received === 3);
+
+      const result = await sqlite.client.execute('SELECT COUNT(*) as count FROM agenda_notifications_slow');
+      expect(Number(result.rows[0]?.count)).toBe(0);
+    } finally {
+      await slowChannel.disconnect();
+    }
+  });
+
+  it('keeps subscribers and pending notifications across reconnect', async () => {
+    const received: JobNotification[] = [];
+    await channel.disconnect();
+    channel.subscribe((notification) => {
+      received.push(notification);
+    });
+    await channel.publish({
+      jobId: toJobId('job-offline'),
+      jobName: 'offline',
+      nextRunAt: null,
+      priority: 0,
+      timestamp: new Date(),
+    });
+    await channel.connect();
+    await waitFor(() => received.length === 1);
+    expect(received[0].jobId.toString()).toBe('job-offline');
+  });
+
+  it('reports poll failures and starts reconnecting', async () => {
+    const failingChannel = new SQLiteNotificationChannel({
+      client: sqlite.client,
+      tableName: 'agenda_notifications_failure',
+      channelName: 'agenda_jobs',
+      pollIntervalMs: 5,
+      retentionMs: 0,
+      reconnect: { enabled: true, maxAttempts: 2, initialDelayMs: 5, maxDelayMs: 10 },
+    });
+    const errors: Error[] = [];
+    failingChannel.on('error', (error) => {
+      errors.push(error);
+    });
+    await failingChannel.connect();
+
+    try {
+      await sqlite.client.execute('DROP TABLE agenda_notifications_failure');
+      await waitFor(() => errors.length >= 1);
+    } finally {
+      await failingChannel.disconnect();
+    }
+  });
+
+  it('disconnect stops polling', async () => {
+    await channel.disconnect();
+    expect(channel.state).toBe('disconnected');
+  });
+
+  it('reconnects after an initial connection failure', async () => {
+    const reconnectChannel = new SQLiteNotificationChannel({
+      tableName: 'agenda_notifications',
+      channelName: 'agenda_jobs',
+      pollIntervalMs: 10,
+      reconnect: { enabled: true, maxAttempts: 3, initialDelayMs: 5, maxDelayMs: 10 },
+    });
+    reconnectChannel.on('error', () => undefined);
+
+    try {
+      await expect(reconnectChannel.connect()).rejects.toThrow('requires');
+      expect(reconnectChannel.state).toBe('reconnecting');
+
+      reconnectChannel.setClient(sqlite.client);
+      await waitFor(() => reconnectChannel.state === 'connected');
+    } finally {
+      await reconnectChannel.disconnect();
+    }
+  });
+});

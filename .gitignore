@@ -1,0 +1,13 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.env
+.env.*
+*.pem
+coverage/
+verify/
+.100x/
+.unslop/
+IMPLEMENTATION_PLAN.md
+tasks/
+*.plan.md

@@ -1,0 +1,72 @@
+import { describe, expect, it } from 'vitest';
+import {
+  getCreateIndexesSQL,
+  getCreateLogsIndexesSQL,
+  getCreateLogsTableSQL,
+  getCreateNotificationIndexesSQL,
+  getCreateNotificationTableSQL,
+  getCreateTableSQL,
+  getDropTableSQL,
+  getMigrationSQL,
+  getUpdateTimestampTriggerSQL,
+} from '../src/schema.js';
+
+describe('schema', () => {
+  it('creates agenda_jobs with required columns', () => {
+    const sql = getCreateTableSQL('agenda_jobs');
+
+    expect(sql).toContain('CREATE TABLE IF NOT EXISTS "agenda_jobs"');
+    expect(sql).toContain('id TEXT PRIMARY KEY');
+    expect(sql).toContain('name TEXT NOT NULL');
+    expect(sql).toContain('priority INTEGER NOT NULL DEFAULT 0');
+    expect(sql).toContain('next_run_at INTEGER');
+    expect(sql).toContain("type TEXT NOT NULL DEFAULT 'normal' CHECK (type IN ('normal','single'))");
+    expect(sql).toContain('locked_at INTEGER');
+    expect(sql).toContain('last_finished_at INTEGER');
+    expect(sql).toContain('failed_at INTEGER');
+    expect(sql).toContain('fail_count INTEGER');
+    expect(sql).toContain('fail_reason TEXT');
+    expect(sql).toContain('repeat_timezone TEXT');
+    expect(sql).toContain('last_run_at INTEGER');
+    expect(sql).toContain('repeat_interval TEXT');
+    expect(sql).toContain("data TEXT NOT NULL DEFAULT '{}'");
+    expect(sql).toContain('repeat_at TEXT');
+    expect(sql).toContain('disabled INTEGER NOT NULL DEFAULT 0');
+    expect(sql).toContain('progress REAL');
+    expect(sql).toContain('fork INTEGER NOT NULL DEFAULT 0');
+    expect(sql).toContain('last_modified_by TEXT');
+    expect(sql).toContain('debounce_started_at INTEGER');
+    expect(sql).toContain('start_date INTEGER');
+    expect(sql).toContain('end_date INTEGER');
+    expect(sql).toContain('skip_days TEXT');
+    expect(sql).toContain('created_at INTEGER NOT NULL');
+    expect(sql).toContain('updated_at INTEGER NOT NULL');
+  });
+
+  it('creates indexes, migrations, trigger, notifications, logs', () => {
+    expect(getCreateIndexesSQL('agenda_jobs').some((sql) => sql.includes("WHERE type = 'single'"))).toBe(true);
+    expect(getCreateIndexesSQL('agenda_jobs').some((sql) => sql.includes('find_and_lock_idx'))).toBe(true);
+    expect(getMigrationSQL('agenda_jobs').every((sql) => sql.includes('ADD COLUMN'))).toBe(true);
+    expect(getUpdateTimestampTriggerSQL('agenda_jobs')).toContain('updated_at');
+    expect(getDropTableSQL('agenda_jobs')).toContain('DROP TABLE IF EXISTS "agenda_jobs"');
+
+    expect(getCreateNotificationTableSQL('agenda_notifications')).toContain('kind TEXT NOT NULL');
+    expect(getCreateNotificationTableSQL('agenda_notifications')).toContain('channel TEXT NOT NULL');
+    expect(getCreateNotificationTableSQL('agenda_notifications')).toContain('payload TEXT NOT NULL');
+    expect(getCreateNotificationIndexesSQL('agenda_notifications').some((sql) => sql.includes('created_at'))).toBe(
+      true
+    );
+
+    expect(getCreateLogsTableSQL('agenda_logs')).toContain('CREATE TABLE IF NOT EXISTS "agenda_logs"');
+    expect(getCreateLogsTableSQL('agenda_logs')).toContain('meta TEXT');
+    expect(getCreateLogsIndexesSQL('agenda_logs').length).toBeGreaterThan(0);
+  });
+
+  it('rejects unsafe table names', () => {
+    expect(() => getCreateTableSQL('agenda_jobs; DROP TABLE agenda_jobs')).toThrow();
+  });
+
+  it('explains the table name rule for an empty name', () => {
+    expect(() => getCreateTableSQL('')).toThrow(/letters, digits and underscore/);
+  });
+});

@@ -1,0 +1,60 @@
+name: Feature request
+description: Propose new behavior or an option for the SQLite backend
+title: '[Feature]: '
+labels: ['enhancement']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the use case before the API. Small changes are more likely to land.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What can you not do today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the smallest API or behavior change that solves it.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Include workarounds or official Agenda backend patterns you considered.
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - 'Job repository'
+        - 'Notifications'
+        - 'Logging'
+        - 'Configuration'
+        - 'Schema'
+        - 'Documentation'
+        - 'Other'
+    validations:
+      required: true
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: Compatibility impact
+      description: Would this change defaults, public types, or existing behavior?
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues.
+          required: true
+        - label: This feature belongs in the driver, not in a calling application.
+          required: true

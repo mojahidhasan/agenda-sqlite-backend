@@ -1,0 +1,542 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Client } from '@libsql/client';
+import type { JobParameters } from 'agenda';
+import { SQLiteJobRepository } from '../src/SQLiteJobRepository.js';
+import { getUpdateTimestampTriggerSQL } from '../src/schema.js';
+import { mockSQLite } from '../src/testing.js';
+import type { IMockSQLite } from '../src/testing.js';
+
+function makeJob(overrides: Partial<JobParameters> = {}): JobParameters {
+  return {
+    name: 'test-job',
+    priority: 0,
+    nextRunAt: new Date('2026-01-01T00:00:00.000Z'),
+    type: 'normal',
+    data: { hello: 'world' },
+    ...overrides,
+  };
+}
+
+describe('SQLiteJobRepository', () => {
+  let sqlite: IMockSQLite;
+  let repository: SQLiteJobRepository;
+
+  beforeEach(async () => {
+    sqlite = await mockSQLite();
+    repository = new SQLiteJobRepository({ client: sqlite.client, tableName: 'agenda_jobs', ensureSchema: true });
+    await repository.connect();
+  });
+
+  afterEach(async () => {
+    await sqlite.disconnect();
+  });
+
+  it('saves and reads every persisted job field', async () => {
+    const job = makeJob({
+      name: 'full',
+      priority: 5,
+      nextRunAt: new Date('2026-02-02T00:00:00.000Z'),
+      lockedAt: new Date('2026-02-01T00:00:00.000Z'),
+      lastFinishedAt: new Date('2026-01-31T00:00:00.000Z'),
+      failedAt: new Date('2026-01-30T00:00:00.000Z'),
+      failCount: 2,
+      failReason: 'boom',
+      repeatTimezone: 'UTC',
+      lastRunAt: new Date('2026-01-29T00:00:00.000Z'),
+      repeatInterval: '5 minutes',
+      data: { userId: 1, nested: { ok: true }, list: [1, 2] },
+      repeatAt: 'every 5 minutes',
+      disabled: true,
+      progress: 42,
+      fork: true,
+      lastModifiedBy: 'tester',
+      debounceStartedAt: new Date('2026-01-28T00:00:00.000Z'),
+      startDate: new Date('2026-01-01T00:00:00.000Z'),
+      endDate: new Date('2026-12-31T00:00:00.000Z'),
+      skipDays: [0, 6],
+      unique: { 'data.userId': 1 },
+      uniqueOpts: { insertOnly: true },
+    });
+
+    const saved = await repository.saveJob(job, { lastModifiedBy: 'tester' });
+    expect(saved._id).toBeDefined();
+
+    const loaded = await repository.getJobById(saved._id!.toString());
+    expect(loaded).not.toBeNull();
+    expect(loaded!.name).toBe('full');
+    expect(loaded!.priority).toBe(5);
+    expect(loaded!.data).toEqual(job.data);
+    expect(loaded!.disabled).toBe(true);
+    expect(loaded!.progress).toBe(42);
+    expect(loaded!.fork).toBe(true);
+    expect(loaded!.repeatInterval).toBe('5 minutes');
+    expect(loaded!.repeatAt).toBe('every 5 minutes');
+    expect(loaded!.repeatTimezone).toBe('UTC');
+    expect(loaded!.failCount).toBe(2);
+    expect(loaded!.failReason).toBe('boom');
+    expect(loaded!.skipDays).toEqual([0, 6]);
+    expect(loaded!.lastModifiedBy).toBe('tester');
+    expect(loaded!.unique).toBeUndefined();
+    expect(loaded!.uniqueOpts).toBeUndefined();
+  });
+
+  it('queryJobs filters, sorts, paginates, and computes paused state', async () => {
+    await repository.saveJob(
+      makeJob({ name: 'a', nextRunAt: new Date('2026-01-01T00:00:00.000Z'), data: { kind: 'x', n: 1 } }),
+      undefined
+    );
+    await repository.saveJob(
+      makeJob({
+        name: 'b',
+        nextRunAt: new Date('2026-01-02T00:00:00.000Z'),
+        disabled: true,
+        data: { kind: 'x', n: 2 },
+      }),
+      undefined
+    );
+    await repository.saveJob(
+      makeJob({ name: 'c', nextRunAt: new Date('2026-01-03T00:00:00.000Z'), data: { kind: 'y' } }),
+      undefined
+    );
+
+    const result = await repository.queryJobs({
+      data: { kind: 'x' },
+      includeDisabled: true,
+      sort: { nextRunAt: 'asc' },
+      skip: 1,
+      limit: 1,
+    });
+    expect(result.total).toBe(2);
+    expect(result.jobs).toHaveLength(1);
+    expect(result.jobs[0].name).toBe('b');
+
+    const paused = await repository.queryJobs({ state: 'paused' });
+    expect(paused.jobs.map((job) => job.name)).toEqual(['b']);
+
+    const noDisabled = await repository.queryJobs({ includeDisabled: false });
+    expect(noDisabled.jobs.map((job) => job.name).sort()).toEqual(['a', 'c']);
+  });
+
+  it('caps query limits and scans across internal pages', async () => {
+    for (let index = 0; index < 501; index++) {
+      await repository.saveJob(makeJob({ name: `page-${index}`, nextRunAt: new Date(Date.now() + index) }), undefined);
+    }
+
+    const capped = new SQLiteJobRepository({ client: sqlite.client, tableName: 'agenda_jobs', maxQueryLimit: 2 });
+    const result = await capped.queryJobs({ limit: 10000, data: { hello: 'world' }, sort: { nextRunAt: 'asc' } });
+    expect(result.total).toBe(501);
+    expect(result.jobs).toHaveLength(2);
+  });
+
+  it('skips local-only pragmas for remote clients', async () => {
+    const remoteClient = {
+      protocol: 'http',
+      execute: () => {
+        throw new Error('remote client must not receive local pragmas');
+      },
+    } as unknown as Client;
+    const remote = new SQLiteJobRepository({ client: remoteClient, ensureSchema: false });
+
+    await expect(remote.connect()).resolves.toBeUndefined();
+  });
+
+  it('chunks large ids and names filters', async () => {
+    const ids = Array.from({ length: 1000 }, (_, index) => `missing-${index}`);
+    const names = Array.from({ length: 1000 }, (_, index) => `missing-name-${index}`);
+
+    expect((await repository.queryJobs({ ids })).total).toBe(0);
+    expect((await repository.queryJobs({ names })).total).toBe(0);
+    expect(await repository.removeJobs({ ids })).toBe(0);
+  });
+
+  it('getQueueSize excludes jobs due at the current instant', async () => {
+    const due = 1_700_000_000_000;
+    await sqlite.client.execute({
+      sql: `INSERT INTO agenda_jobs (id,name,priority,next_run_at,type,data,disabled,fork,created_at,updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?)`,
+      args: ['due-now', 'due-now', 0, due, 'normal', '{}', 0, 0, due, due],
+    });
+
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(due);
+    try {
+      expect(await repository.getQueueSize()).toBe(0);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('treats empty string name and id as no matches', async () => {
+    await repository.saveJob(makeJob({ name: 'a' }), undefined);
+
+    expect((await repository.queryJobs({ name: '' })).total).toBe(0);
+    expect((await repository.queryJobs({ id: '' })).total).toBe(0);
+  });
+
+  it('keeps page and total from the same read', async () => {
+    await repository.saveJob(makeJob({ name: 'paged' }), undefined);
+    const base = sqlite.client;
+    let calls = 0;
+    const wrapped = {
+      protocol: base.protocol,
+      execute: async (statement: Parameters<Client['execute']>[0]) => {
+        const result = await base.execute(statement);
+        if (calls++ === 0) {
+          await base.execute({
+            sql: `INSERT INTO agenda_jobs (id,name,priority,next_run_at,type,data,disabled,fork,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+            args: ['extra', 'paged', 0, Date.now(), 'normal', '{}', 0, 0, Date.now(), Date.now()],
+          });
+        }
+        return result;
+      },
+    } as unknown as Client;
+    const repo = new SQLiteJobRepository({ client: wrapped, tableName: 'agenda_jobs', ensureSchema: false });
+
+    const result = await repo.queryJobs({ name: 'paged' });
+
+    expect(result.jobs).toHaveLength(1);
+    expect(result.total).toBe(1);
+  });
+
+  it('treats empty ids and names arrays as no matches', async () => {
+    await repository.saveJob(makeJob({ name: 'a' }), undefined);
+    await repository.saveJob(makeJob({ name: 'b' }), undefined);
+
+    expect((await repository.queryJobs({ ids: [] })).jobs).toEqual([]);
+    expect((await repository.queryJobs({ names: [] })).jobs).toEqual([]);
+  });
+
+  it('getJobsOverview, getDistinctJobNames, getQueueSize', async () => {
+    await repository.saveJob(makeJob({ name: 'a', nextRunAt: new Date(Date.now() - 1000) }), undefined);
+    await repository.saveJob(makeJob({ name: 'a', nextRunAt: new Date(Date.now() + 10000) }), undefined);
+    await repository.saveJob(makeJob({ name: 'b', nextRunAt: null }), undefined);
+
+    expect(await repository.getDistinctJobNames()).toEqual(['a', 'b']);
+    expect(await repository.getQueueSize()).toBe(1);
+    const overview = await repository.getJobsOverview();
+    expect(overview.find((item) => item.name === 'a')!.total).toBe(2);
+    expect(overview.find((item) => item.name === 'b')!.completed).toBe(1);
+  });
+
+  it('saveJobState, unlockJob, unlockJobs', async () => {
+    const saved = await repository.saveJob(makeJob({ nextRunAt: new Date(Date.now() - 1000) }), undefined);
+    await repository.lockJob(saved, { lastModifiedBy: 'worker' });
+
+    await repository.saveJobState(
+      {
+        ...saved,
+        lockedAt: undefined,
+        nextRunAt: null,
+        lastRunAt: new Date(),
+        progress: 100,
+        lastFinishedAt: new Date(),
+        lastModifiedBy: 'worker',
+      },
+      { lastModifiedBy: 'worker' }
+    );
+
+    expect((await repository.getJobById(saved._id!.toString()))!.nextRunAt).toBeNull();
+
+    const again = await repository.saveJob(makeJob({ nextRunAt: new Date(Date.now() - 1000) }), undefined);
+    await repository.lockJob(again, undefined);
+    await repository.unlockJob(again);
+    await repository.lockJob(again, undefined);
+    await repository.unlockJobs([again._id!]);
+    expect((await repository.getJobById(again._id!.toString()))!.lockedAt).toBeUndefined();
+  });
+
+  it('saveJobState throws when row is missing', async () => {
+    await expect(
+      repository.saveJobState(
+        makeJob({ _id: '00000000-0000-0000-0000-000000000000' as never, name: 'missing' }),
+        undefined
+      )
+    ).rejects.toThrow('cannot be updated');
+  });
+
+  it('names the vanished job without hedging', async () => {
+    await expect(
+      repository.saveJobState(
+        makeJob({ _id: '00000000-0000-0000-0000-000000000000' as never, name: 'missing' }),
+        undefined
+      )
+    ).rejects.toThrow(/no longer exists/);
+  });
+
+  it('saveJob update persists processor-managed fields', async () => {
+    const saved = await repository.saveJob(makeJob(), undefined);
+    const lockedAt = new Date('2026-03-01T00:00:00.000Z');
+    const lastRunAt = new Date('2026-03-02T00:00:00.000Z');
+    const lastFinishedAt = new Date('2026-03-03T00:00:00.000Z');
+    const debounceStartedAt = new Date('2026-03-04T00:00:00.000Z');
+
+    const updated = await repository.saveJob(
+      { ...saved, lockedAt, lastRunAt, lastFinishedAt, progress: 55, debounceStartedAt },
+      undefined
+    );
+
+    expect(updated.lockedAt!.toISOString()).toBe(lockedAt.toISOString());
+    expect(updated.lastRunAt!.toISOString()).toBe(lastRunAt.toISOString());
+    expect(updated.lastFinishedAt!.toISOString()).toBe(lastFinishedAt.toISOString());
+    expect(updated.progress).toBe(55);
+    expect(updated.debounceStartedAt!.toISOString()).toBe(debounceStartedAt.toISOString());
+
+    const loaded = await repository.getJobById(saved._id!.toString());
+    expect(loaded!.progress).toBe(55);
+    expect(loaded!.lockedAt!.toISOString()).toBe(lockedAt.toISOString());
+  });
+
+  it('unique save update persists processor-managed fields', async () => {
+    const unique = { 'data.userId': 7 };
+    const first = await repository.saveJob(makeJob({ data: { userId: 7 }, unique }), undefined);
+    const lockedAt = new Date('2026-03-05T00:00:00.000Z');
+    const lastRunAt = new Date('2026-03-06T00:00:00.000Z');
+
+    const updated = await repository.saveJob(
+      makeJob({ data: { userId: 7 }, unique, lockedAt, lastRunAt, progress: 33 }),
+      undefined
+    );
+
+    expect(updated._id!.toString()).toBe(first._id!.toString());
+    expect(updated.lockedAt!.toISOString()).toBe(lockedAt.toISOString());
+    expect(updated.lastRunAt!.toISOString()).toBe(lastRunAt.toISOString());
+    expect(updated.progress).toBe(33);
+  });
+
+  it('saveJob with a removed _id returns the original job and does not insert a duplicate', async () => {
+    const saved = await repository.saveJob(makeJob(), undefined);
+    await repository.removeJobs({ id: saved._id! });
+
+    const result = await repository.saveJob(saved, undefined);
+    expect(result._id!.toString()).toBe(saved._id!.toString());
+    expect((await repository.queryJobs({ name: 'test-job' })).total).toBe(0);
+  });
+
+  it('removeJobs, disableJobs, enableJobs, purgeAllJobs', async () => {
+    const a = await repository.saveJob(makeJob({ name: 'a', data: { userId: 1 } }), undefined);
+    const b = await repository.saveJob(makeJob({ name: 'b', data: { userId: 2 } }), undefined);
+
+    expect(await repository.removeJobs({})).toBe(0);
+    expect(await repository.disableJobs({ data: { userId: 1 } })).toBe(1);
+    expect((await repository.getJobById(a._id!.toString()))!.disabled).toBe(true);
+    expect(await repository.enableJobs({ id: a._id! })).toBe(1);
+    expect(await repository.removeJobs({ names: ['a', 'b'] })).toBe(2);
+    expect(await repository.getJobById(b._id!.toString())).toBeNull();
+    expect(await repository.purgeAllJobs()).toBe(0);
+  });
+
+  it('round-trips null, scalar, array, and nested data and matches containment', async () => {
+    await repository.saveJob(makeJob({ name: 'null-data', data: null }), undefined);
+    await repository.saveJob(makeJob({ name: 'scalar-data', data: 42 }), undefined);
+    await repository.saveJob(makeJob({ name: 'array-data', data: [1, 2, 3] }), undefined);
+    await repository.saveJob(makeJob({ name: 'object-data', data: { nested: { value: 1 } } }), undefined);
+
+    expect((await repository.queryJobs({ data: null })).jobs.map((job) => job.name)).toEqual(['null-data']);
+    expect((await repository.queryJobs({ data: 42 })).jobs.map((job) => job.name)).toEqual(['scalar-data']);
+    expect((await repository.queryJobs({ data: [2] })).jobs.map((job) => job.name)).toEqual(['array-data']);
+    expect((await repository.queryJobs({ data: { nested: { value: 1 } } })).jobs.map((job) => job.name)).toEqual([
+      'object-data',
+    ]);
+
+    expect(await repository.removeJobs({ data: null })).toBe(1);
+    expect(await repository.removeJobs({ data: [2] })).toBe(1);
+    expect(await repository.removeJobs({ data: 42 })).toBe(1);
+    expect(await repository.removeJobs({ data: { nested: { value: 1 } } })).toBe(1);
+  });
+
+  it('atomic lockJob allows one winner', async () => {
+    const saved = await repository.saveJob(makeJob({ nextRunAt: new Date(Date.now() - 1000) }), undefined);
+    const [first, second] = await Promise.all([
+      repository.lockJob(saved, { lastModifiedBy: 'one' }),
+      repository.lockJob(saved, { lastModifiedBy: 'two' }),
+    ]);
+    expect([first, second].filter(Boolean)).toHaveLength(1);
+  });
+
+  it('getNextJobToRun recovers stale locks and ignores disabled/unknown names', async () => {
+    const due = await repository.saveJob(makeJob({ name: 'job', nextRunAt: new Date(Date.now() - 1000) }), undefined);
+    const disabled = await repository.saveJob(
+      makeJob({ name: 'job', nextRunAt: new Date(Date.now() - 1000), disabled: true }),
+      undefined
+    );
+
+    expect(await repository.getNextJobToRun('unknown', new Date(), new Date(0), undefined, undefined)).toBeUndefined();
+
+    const locked = await repository.getNextJobToRun('job', new Date(), new Date(0), undefined, {
+      lastModifiedBy: 'worker',
+    });
+    expect(locked!.name).toBe('job');
+    expect(locked!.lockedAt).toBeInstanceOf(Date);
+    expect(locked!.lastModifiedBy).toBe('worker');
+
+    expect(await repository.getNextJobToRun('job', new Date(), new Date(0), undefined, undefined)).toBeUndefined();
+
+    const stale = await repository.getNextJobToRun(
+      'job',
+      new Date(),
+      new Date(Date.now() + 10000),
+      undefined,
+      undefined
+    );
+    expect(stale!.name).toBe('job');
+    expect(stale!._id!.toString()).not.toBe(disabled._id!.toString());
+    expect(due.name).toBe('job');
+  });
+
+  it('getNextJobToRun reclaims expired locks without nextRunAt', async () => {
+    const staleLock = new Date(Date.now() - 60000);
+    const oneTime = await repository.saveJob(
+      makeJob({ name: 'one-time', nextRunAt: null, lockedAt: staleLock }),
+      undefined
+    );
+    const futureWithStaleLock = await repository.saveJob(
+      makeJob({ name: 'future-stale', nextRunAt: new Date(Date.now() + 120000), lockedAt: staleLock }),
+      undefined
+    );
+    const lockDeadline = new Date(Date.now() - 1000);
+
+    const reclaimedOneTime = await repository.getNextJobToRun(
+      'one-time',
+      new Date(),
+      lockDeadline,
+      undefined,
+      undefined
+    );
+    const reclaimedFuture = await repository.getNextJobToRun(
+      'future-stale',
+      new Date(),
+      lockDeadline,
+      undefined,
+      undefined
+    );
+
+    expect(reclaimedOneTime!._id!.toString()).toBe(oneTime._id!.toString());
+    expect(reclaimedFuture!._id!.toString()).toBe(futureWithStaleLock._id!.toString());
+    expect(reclaimedOneTime!.lockedAt!.getTime()).toBeGreaterThan(staleLock.getTime());
+  });
+
+  it('getNextJobToRun does not lock future jobs without an expired lock', async () => {
+    const future = new Date(Date.now() + 60000);
+    await repository.saveJob(makeJob({ name: 'future', nextRunAt: future }), undefined);
+
+    expect(await repository.getNextJobToRun('future', new Date(), new Date(), undefined, undefined)).toBeUndefined();
+  });
+
+  it('type single upserts by name', async () => {
+    const first = await repository.saveJob(makeJob({ type: 'single', name: 'single', data: { n: 1 } }), undefined);
+    const second = await repository.saveJob(makeJob({ type: 'single', name: 'single', data: { n: 2 } }), undefined);
+    expect(second._id!.toString()).toBe(first._id!.toString());
+    expect(second.data).toEqual({ n: 2 });
+    expect((await repository.queryJobs({ name: 'single' })).total).toBe(1);
+  });
+
+  it('keeps disabled state when a single job is re-saved', async () => {
+    const saved = await repository.saveJob(makeJob({ name: 'paused-single', type: 'single' }), undefined);
+    await repository.disableJobs({ id: saved._id });
+
+    await repository.saveJob(makeJob({ name: 'paused-single', type: 'single' }), undefined);
+
+    expect((await repository.getJobById(saved._id!.toString()))!.disabled).toBe(true);
+  });
+
+  it('keeps disabled state when a unique job is re-saved', async () => {
+    const unique = { name: 'paused-unique' };
+    const saved = await repository.saveJob(makeJob({ name: 'paused-unique', unique }), undefined);
+    await repository.disableJobs({ id: saved._id });
+
+    await repository.saveJob(makeJob({ name: 'paused-unique', unique }), undefined);
+
+    expect((await repository.getJobById(saved._id!.toString()))!.disabled).toBe(true);
+  });
+
+  it('stores updated_at with millisecond resolution', async () => {
+    const saved = await repository.saveJob(makeJob({ name: 'timestamp' }), undefined);
+    const read = async (): Promise<number> => {
+      const row = await sqlite.client.execute({
+        sql: 'SELECT updated_at FROM agenda_jobs WHERE id = ?',
+        args: [saved._id!.toString()],
+      });
+      return Number(row.rows[0].updated_at);
+    };
+    const future = Date.now() + 5000;
+    await sqlite.client.execute('DROP TRIGGER IF EXISTS agenda_jobs_updated_at_trigger');
+    await sqlite.client.execute({
+      sql: 'UPDATE agenda_jobs SET updated_at = ? WHERE id = ?',
+      args: [future, saved._id!.toString()],
+    });
+    await sqlite.client.executeMultiple(getUpdateTimestampTriggerSQL('agenda_jobs'));
+
+    await repository.saveJob({ ...saved, priority: 9 }, undefined);
+
+    const after = await read();
+    expect(after).toBeGreaterThanOrEqual(future);
+  });
+
+  it('unique + insertOnly does not update existing', async () => {
+    const unique = { 'data.userId': 1 };
+    const first = await repository.saveJob(makeJob({ data: { userId: 1 }, unique, priority: 1 }), undefined);
+    const second = await repository.saveJob(
+      makeJob({ data: { userId: 1 }, unique, priority: 9, uniqueOpts: { insertOnly: true } }),
+      undefined
+    );
+    expect(second._id!.toString()).toBe(first._id!.toString());
+    expect(second.priority).toBe(1);
+    expect((await repository.queryJobs({ data: { userId: 1 } })).total).toBe(1);
+  });
+
+  it('unique + trailing debounce reschedules', async () => {
+    const unique = { name: 'debounced' };
+    const start = Date.now();
+    const first = await repository.saveJob(
+      makeJob({
+        name: 'debounced',
+        unique,
+        nextRunAt: new Date(start + 100000),
+        uniqueOpts: { debounce: { delay: 1000 } },
+      }),
+      undefined
+    );
+    expect(first.nextRunAt!.getTime()).toBeGreaterThanOrEqual(start + 1000);
+
+    const second = await repository.saveJob(
+      makeJob({
+        name: 'debounced',
+        unique,
+        nextRunAt: new Date(start + 100000),
+        uniqueOpts: { debounce: { delay: 1000, maxWait: 5000 } },
+      }),
+      undefined
+    );
+    expect(second._id!.toString()).toBe(first._id!.toString());
+    expect(second.nextRunAt!.getTime()).toBeLessThanOrEqual(start + 10000);
+  });
+
+  it('unique + leading debounce keeps original nextRunAt inside window', async () => {
+    const unique = { name: 'leading' };
+    const original = new Date(Date.now() + 60000);
+    await repository.saveJob(
+      makeJob({
+        name: 'leading',
+        unique,
+        nextRunAt: original,
+        uniqueOpts: { debounce: { delay: 60000, strategy: 'leading' } },
+      }),
+      undefined
+    );
+    const second = await repository.saveJob(
+      makeJob({
+        name: 'leading',
+        unique,
+        nextRunAt: new Date(Date.now() + 120000),
+        uniqueOpts: { debounce: { delay: 60000, strategy: 'leading' } },
+      }),
+      undefined
+    );
+    expect(second.nextRunAt!.getTime()).toBe(original.getTime());
+  });
+
+  it('unique rejects invalid columns', async () => {
+    await expect(
+      repository.saveJob(makeJob({ unique: { 'name;DROP TABLE agenda_jobs': 'x' } }), undefined)
+    ).rejects.toThrow('Invalid unique constraint field');
+  });
+});

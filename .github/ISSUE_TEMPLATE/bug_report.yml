@@ -1,0 +1,76 @@
+name: Bug report
+description: Report incorrect behavior in the SQLite/libsql backend
+title: '[Bug]: '
+labels: ['bug']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Remove API keys, database tokens, and connection strings before submitting.
+  - type: input
+    id: package-version
+    attributes:
+      label: Package version
+      description: Output of `npm ls agenda-sqlite-backend`
+      placeholder: '0.1.0'
+    validations:
+      required: true
+  - type: input
+    id: node-version
+    attributes:
+      label: Node version
+      description: Output of `node --version`
+      placeholder: 'v20.11.0'
+    validations:
+      required: true
+  - type: input
+    id: agenda-version
+    attributes:
+      label: Agenda version
+      description: Output of `npm ls agenda`
+      placeholder: '6.2.8'
+    validations:
+      required: true
+  - type: dropdown
+    id: db-mode
+    attributes:
+      label: Database mode
+      description: Which configuration reproduces the bug?
+      options:
+        - 'Local SQLite file'
+        - 'libsql/Turso remote'
+        - 'Both'
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Prefer a small test using `mockSQLite()` from `src/testing.ts`.
+      render: ts
+    validations:
+      required: true
+  - type: textarea
+    id: expected-actual
+    attributes:
+      label: Expected and actual behavior
+      description: State what should happen and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Redact tokens, API keys, emails, and connection strings.
+      render: shell
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues.
+          required: true
+        - label: I removed all secrets and personal data from this report.
+          required: true

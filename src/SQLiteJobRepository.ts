@@ -1,0 +1,1117 @@
+import debug from 'debug';
+import { randomUUID } from 'node:crypto';
+import type { Client, InValue, ResultSet } from '@libsql/client';
+import { computeJobState, toJobId } from 'agenda';
+import type {
+  DebounceOptions,
+  JobId,
+  JobParameters,
+  JobRepository,
+  JobRepositoryOptions,
+  JobsOverview,
+  JobsQueryOptions,
+  JobsResult,
+  JobsSort,
+  JobWithState,
+  RemoveJobsOptions,
+  SortDirection,
+  UniqueOpts,
+} from 'agenda';
+import {
+  assertTableName,
+  getCreateIndexesSQL,
+  getCreateTableSQL,
+  getMigrationSQL,
+  getUpdateTimestampTriggerSQL,
+} from './schema.js';
+import type { SQLiteExecutor, SQLiteJobRepositoryConfig, SQLiteJobRow, SQLiteSort } from './types.js';
+
+const log = debug('agenda:sqlite:repository');
+
+const QUERY_PAGE_SIZE = 500;
+const DEFAULT_MAX_QUERY_LIMIT = 1000;
+
+const UNIQUE_QUERYABLE_COLUMNS = new Set<string>([
+  'id',
+  'name',
+  'priority',
+  'next_run_at',
+  'type',
+  'locked_at',
+  'last_finished_at',
+  'failed_at',
+  'fail_count',
+  'fail_reason',
+  'repeat_timezone',
+  'last_run_at',
+  'repeat_interval',
+  'data',
+  'repeat_at',
+  'disabled',
+  'progress',
+  'fork',
+  'last_modified_by',
+  'debounce_started_at',
+  'start_date',
+  'end_date',
+  'skip_days',
+  'created_at',
+  'updated_at',
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function jsonEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== typeof b) return false;
+  if (a === null || b === null) return a === b;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    return a.every((item, index) => jsonEqual(item, b[index]));
+  }
+  if (isRecord(a) && isRecord(b)) {
+    const aKeys = Object.keys(a);
+    const bKeys = Object.keys(b);
+    if (aKeys.length !== bKeys.length) return false;
+    return aKeys.every((key) => Object.prototype.hasOwnProperty.call(b, key) && jsonEqual(a[key], b[key]));
+  }
+  return false;
+}
+
+function jsonContains(target: unknown, filter: unknown): boolean {
+  if (filter === null || typeof filter !== 'object') return jsonEqual(target, filter);
+  if (Array.isArray(filter)) {
+    if (!Array.isArray(target)) return false;
+    return filter.every((item) => target.some((targetItem) => jsonContains(targetItem, item)));
+  }
+  if (!isRecord(target)) return false;
+  return Object.entries(filter).every(
+    ([key, value]) => Object.prototype.hasOwnProperty.call(target, key) && jsonContains(target[key], value)
+  );
+}
+
+function parseJson(value: string | null): unknown {
+  if (value === null) return null;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
+}
+
+function num(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'bigint') return Number(value);
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function bool(value: unknown): boolean {
+  return value === 1 || value === '1' || value === true;
+}
+
+function toMs(value: Date | number | string | null | undefined): number | null {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.getTime() : null;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  const parsed = new Date(value).getTime();
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function toDate(value: number | null): Date | undefined {
+  return value === null ? undefined : new Date(value);
+}
+
+function toBindable(value: unknown): InValue {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) return toMs(value);
+  if (typeof value === 'boolean') return value ? 1 : 0;
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string') return value;
+  throw new TypeError(`Unsupported SQLite bind value: ${typeof value}`);
+}
+
+function camelToSnake(key: string): string {
+  if (key === '_id' || key === 'id') return 'id';
+  return key.replace(/([A-Z])/g, '_$1').toLowerCase();
+}
+
+function uniqueValueForJsonExtract(value: unknown): InValue {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) return toMs(value);
+  if (typeof value === 'boolean') return value ? 1 : 0;
+  if (typeof value === 'number' || typeof value === 'bigint' || typeof value === 'string') return value;
+  return JSON.stringify(value);
+}
+
+async function exec(executor: SQLiteExecutor, sql: string, args: InValue[] = []): Promise<ResultSet> {
+  return executor.execute({ sql, args });
+}
+
+export class SQLiteJobRepository implements JobRepository {
+  private readonly client: Client;
+  private readonly tableName: string;
+  private readonly table: string;
+  private readonly ensureSchema: boolean;
+  private readonly sort: SQLiteSort;
+  private readonly maxQueryLimit: number;
+
+  constructor(config: SQLiteJobRepositoryConfig) {
+    this.client = config.client;
+    this.tableName = config.tableName ?? 'agenda_jobs';
+    this.table = assertTableName(this.tableName);
+    this.ensureSchema = config.ensureSchema ?? true;
+    this.sort = config.sort ?? { nextRunAt: 'asc', priority: 'desc' };
+    const configuredLimit = config.maxQueryLimit ?? DEFAULT_MAX_QUERY_LIMIT;
+    this.maxQueryLimit = Number.isFinite(configuredLimit)
+      ? Math.max(1, Math.trunc(configuredLimit))
+      : DEFAULT_MAX_QUERY_LIMIT;
+  }
+
+  async connect(): Promise<void> {
+    log('connecting');
+    if (this.client.protocol === 'file') {
+      await exec(this.client, 'PRAGMA busy_timeout = 5000');
+      await exec(this.client, 'PRAGMA journal_mode=WAL');
+    }
+
+    if (this.ensureSchema) {
+      await exec(this.client, getCreateTableSQL(this.tableName));
+      for (const sql of getCreateIndexesSQL(this.tableName)) {
+        await exec(this.client, sql);
+      }
+      await this.applyMigrations();
+      await this.client.executeMultiple(getUpdateTimestampTriggerSQL(this.tableName));
+    }
+  }
+
+  private async applyMigrations(): Promise<void> {
+    for (const sql of getMigrationSQL(this.tableName)) {
+      try {
+        await exec(this.client, sql);
+      } catch (error) {
+        if (!(error instanceof Error) || !error.message.toLowerCase().includes('duplicate column')) {
+          throw error;
+        }
+      }
+    }
+  }
+
+  async disconnect(): Promise<void> {
+    // Client lifetime is owned by SQLiteBackend, not repository.
+  }
+
+  rowToJob<DATA = unknown>(row: SQLiteJobRow): JobParameters<DATA> {
+    const repeatInterval = row.repeat_interval ?? undefined;
+
+    return {
+      _id: toJobId(row.id) as JobId,
+      name: row.name,
+      priority: num(row.priority) ?? 0,
+      nextRunAt: toDate(num(row.next_run_at)) ?? null,
+      type: row.type === 'single' ? 'single' : 'normal',
+      lockedAt: toDate(num(row.locked_at)),
+      lastFinishedAt: toDate(num(row.last_finished_at)),
+      failedAt: toDate(num(row.failed_at)),
+      failCount: num(row.fail_count) ?? undefined,
+      failReason: row.fail_reason ?? undefined,
+      repeatTimezone: row.repeat_timezone ?? undefined,
+      lastRunAt: toDate(num(row.last_run_at)),
+      repeatInterval,
+      data: parseJson(row.data) as DATA,
+      repeatAt: row.repeat_at ?? undefined,
+      disabled: bool(row.disabled),
+      progress: num(row.progress) ?? undefined,
+      fork: bool(row.fork),
+      lastModifiedBy: row.last_modified_by ?? undefined,
+      debounceStartedAt: toDate(num(row.debounce_started_at)),
+      startDate: toDate(num(row.start_date)),
+      endDate: toDate(num(row.end_date)),
+      skipDays: row.skip_days === null ? undefined : ((parseJson(row.skip_days) as number[] | null) ?? undefined),
+    };
+  }
+
+  async getJobById(id: string): Promise<JobParameters | null> {
+    const result = await exec(this.client, `SELECT * FROM ${this.table} WHERE id = ?`, [id]);
+    if (result.rows.length === 0) return null;
+    return this.rowToJob(result.rows[0] as unknown as SQLiteJobRow);
+  }
+
+  private addInCondition(
+    conditions: string[],
+    params: InValue[],
+    column: string,
+    value: string | undefined,
+    values: string[] | undefined
+  ): void {
+    if (value !== undefined) {
+      conditions.push(`${column} = ?`);
+      params.push(value);
+    } else if (values) {
+      if (values.length === 0) {
+        conditions.push('1 = 0');
+      } else {
+        conditions.push(`${column} IN (${values.map(() => '?').join(',')})`);
+        params.push(...values);
+      }
+    }
+  }
+
+  private withState<DATA>(job: JobParameters<DATA>, now: Date): JobWithState<DATA> {
+    const state = job.disabled ? 'paused' : computeJobState(job, now);
+    return { ...job, _id: job._id as JobId, state };
+  }
+
+  async queryJobs(options: JobsQueryOptions = {}): Promise<JobsResult> {
+    const { name, names, state, id, ids, search, data, includeDisabled = true, sort } = options;
+
+    const skip = Number.isFinite(options.skip) ? Math.max(0, Math.trunc(options.skip!)) : 0;
+    const requestedLimit = Number.isFinite(options.limit) ? Math.trunc(options.limit!) : 0;
+    const limit = requestedLimit > 0 ? Math.min(requestedLimit, this.maxQueryLimit) : this.maxQueryLimit;
+
+    const conditions: string[] = [];
+    const params: InValue[] = [];
+
+    this.addInCondition(conditions, params, 'name', name, names);
+    this.addInCondition(conditions, params, 'id', id, ids);
+
+    if (search) {
+      conditions.push('instr(lower(name), lower(?)) > 0');
+      params.push(search);
+    }
+
+    if (!includeDisabled) {
+      conditions.push('disabled = 0');
+    }
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const orderBy = `${this.toOrderByClause(sort)}, id ASC`;
+
+    if (data === undefined && state === undefined) {
+      const page = await exec(
+        this.client,
+        `SELECT *, COUNT(*) OVER () AS total FROM ${this.table} ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
+        [...params, limit, skip]
+      );
+      const now = new Date();
+      return {
+        jobs: page.rows.map((row) => this.withState(this.rowToJob(row as unknown as SQLiteJobRow), now)),
+        total: num(page.rows[0]?.total) ?? 0,
+      };
+    }
+
+    const now = new Date();
+    let total = 0;
+    let offset = 0;
+    const jobsWithState: JobWithState[] = [];
+
+    for (;;) {
+      const result = await exec(
+        this.client,
+        `SELECT * FROM ${this.table} ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
+        [...params, QUERY_PAGE_SIZE, offset]
+      );
+
+      if (result.rows.length === 0) break;
+
+      for (const row of result.rows) {
+        const job = this.rowToJob(row as unknown as SQLiteJobRow);
+        if (data !== undefined && !jsonContains(job.data, data)) continue;
+
+        const jobWithState = this.withState(job, now);
+        if (state) {
+          if (state === 'paused') {
+            if (jobWithState.disabled !== true) continue;
+          } else if (jobWithState.state !== state) {
+            continue;
+          }
+        }
+
+        const matchIndex = total++;
+        if (matchIndex >= skip && jobsWithState.length < limit) {
+          jobsWithState.push(jobWithState);
+        }
+      }
+
+      offset += result.rows.length;
+      if (result.rows.length < QUERY_PAGE_SIZE) break;
+    }
+
+    return { jobs: jobsWithState, total };
+  }
+
+  private toOrderByClause(sort?: JobsSort): string {
+    const parts: string[] = [];
+    const push = (column: string, direction: SortDirection | undefined, nullsLast = true) => {
+      if (direction === undefined) return;
+      parts.push(`${column} ${direction === 'asc' ? 'ASC' : 'DESC'}${nullsLast ? ' NULLS LAST' : ''}`);
+    };
+
+    push('next_run_at', sort?.nextRunAt);
+    push('last_run_at', sort?.lastRunAt);
+    push('last_finished_at', sort?.lastFinishedAt);
+    push('priority', sort?.priority, false);
+    push('name', sort?.name, false);
+    if (sort?.data !== undefined)
+      parts.push(`json_extract(data, '$') ${sort.data === 'asc' ? 'ASC' : 'DESC'} NULLS LAST`);
+
+    if (parts.length === 0) return this.defaultOrderBy();
+
+    return parts.join(', ');
+  }
+
+  private defaultOrderBy(): string {
+    const nextRunAt = this.sort.nextRunAt === 'desc' ? 'DESC' : 'ASC';
+    const priority = this.sort.priority === 'asc' ? 'ASC' : 'DESC';
+    return `next_run_at ${nextRunAt} NULLS LAST, priority ${priority}`;
+  }
+
+  private emptyOverview(name: string): JobsOverview {
+    return {
+      name,
+      total: 0,
+      running: 0,
+      scheduled: 0,
+      queued: 0,
+      completed: 0,
+      failed: 0,
+      repeating: 0,
+      paused: 0,
+    };
+  }
+
+  async getJobsOverview(): Promise<JobsOverview[]> {
+    const now = new Date();
+    const overviews = new Map<string, JobsOverview>();
+    let offset = 0;
+
+    for (;;) {
+      const result = await exec(this.client, `SELECT * FROM ${this.table} ORDER BY name ASC, id ASC LIMIT ? OFFSET ?`, [
+        QUERY_PAGE_SIZE,
+        offset,
+      ]);
+
+      if (result.rows.length === 0) break;
+
+      for (const row of result.rows) {
+        const job = this.rowToJob(row as unknown as SQLiteJobRow);
+        let overview = overviews.get(job.name);
+        if (!overview) {
+          overview = this.emptyOverview(job.name);
+          overviews.set(job.name, overview);
+        }
+
+        overview.total++;
+        if (job.disabled) {
+          overview.paused++;
+        } else {
+          const jobState = computeJobState(job, now);
+          if (jobState !== 'paused') overview[jobState]++;
+        }
+      }
+
+      offset += result.rows.length;
+      if (result.rows.length < QUERY_PAGE_SIZE) break;
+    }
+
+    return Array.from(overviews.values());
+  }
+
+  async getDistinctJobNames(): Promise<string[]> {
+    const result = await exec(this.client, `SELECT DISTINCT name FROM ${this.table} ORDER BY name`);
+    return result.rows.map((row) => String(row.name));
+  }
+
+  async getQueueSize(): Promise<number> {
+    const result = await exec(
+      this.client,
+      `SELECT COUNT(*) as count FROM ${this.table} WHERE next_run_at IS NOT NULL AND next_run_at < ?`,
+      [Date.now()]
+    );
+    return num(result.rows[0]?.count) ?? 0;
+  }
+
+  async removeJobs(options: RemoveJobsOptions): Promise<number> {
+    return this.applyRemoval(options, 'DELETE');
+  }
+
+  async disableJobs(options: RemoveJobsOptions): Promise<number> {
+    return this.applyRemoval(options, 'DISABLE');
+  }
+
+  async enableJobs(options: RemoveJobsOptions): Promise<number> {
+    return this.applyRemoval(options, 'ENABLE');
+  }
+
+  async purgeAllJobs(): Promise<number> {
+    const result = await exec(this.client, `DELETE FROM ${this.table}`);
+    return result.rowsAffected;
+  }
+
+  private async applyRemoval(options: RemoveJobsOptions, mode: 'DELETE' | 'DISABLE' | 'ENABLE'): Promise<number> {
+    const { conditions, params, hasCriteria } = this.buildRemoveWhere(options);
+    if (!hasCriteria) return 0;
+
+    const sqlUpdate =
+      mode === 'DELETE' ? 'DELETE' : `UPDATE ${this.table} SET disabled = ${mode === 'DISABLE' ? 1 : 0}`;
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+    if (options.data === undefined) {
+      const sql = mode === 'DELETE' ? `DELETE FROM ${this.table} ${where}` : `${sqlUpdate} ${where}`;
+      const result = await exec(this.client, sql, params);
+      return result.rowsAffected;
+    }
+
+    let affected = 0;
+    let lastId: string | null = null;
+
+    for (;;) {
+      const scanConditions = [...conditions];
+      const scanParams = [...params];
+      if (lastId !== null) {
+        scanConditions.push('id > ?');
+        scanParams.push(lastId);
+      }
+
+      const scanWhere = scanConditions.length > 0 ? `WHERE ${scanConditions.join(' AND ')}` : '';
+      const rows = await exec(this.client, `SELECT id, data FROM ${this.table} ${scanWhere} ORDER BY id ASC LIMIT ?`, [
+        ...scanParams,
+        QUERY_PAGE_SIZE,
+      ]);
+
+      if (rows.rows.length === 0) break;
+      lastId = String(rows.rows[rows.rows.length - 1].id);
+
+      const ids = rows.rows
+        .filter((row) => jsonContains(parseJson(row.data === null ? null : String(row.data)), options.data))
+        .map((row) => String(row.id));
+
+      for (const part of chunk(ids, 500)) {
+        const placeholders = part.map(() => '?').join(',');
+        const sql =
+          mode === 'DELETE'
+            ? `DELETE FROM ${this.table} WHERE id IN (${placeholders})`
+            : `${sqlUpdate} WHERE id IN (${placeholders})`;
+        const result = await exec(this.client, sql, part);
+        affected += result.rowsAffected;
+      }
+
+      if (rows.rows.length < QUERY_PAGE_SIZE) break;
+    }
+
+    return affected;
+  }
+
+  private buildRemoveWhere(options: RemoveJobsOptions): {
+    conditions: string[];
+    params: InValue[];
+    hasCriteria: boolean;
+  } {
+    const conditions: string[] = [];
+    const params: InValue[] = [];
+    let hasCriteria = false;
+
+    if (options.id) {
+      conditions.push('id = ?');
+      params.push(options.id.toString());
+      hasCriteria = true;
+    } else if (options.ids && options.ids.length > 0) {
+      conditions.push(`id IN (${options.ids.map(() => '?').join(',')})`);
+      params.push(...options.ids.map((id) => id.toString()));
+      hasCriteria = true;
+    }
+
+    if (options.name) {
+      conditions.push('name = ?');
+      params.push(options.name);
+      hasCriteria = true;
+    } else if (options.names && options.names.length > 0) {
+      conditions.push(`name IN (${options.names.map(() => '?').join(',')})`);
+      params.push(...options.names);
+      hasCriteria = true;
+    } else if (options.notNames && options.notNames.length > 0) {
+      conditions.push(`name NOT IN (${options.notNames.map(() => '?').join(',')})`);
+      params.push(...options.notNames);
+      hasCriteria = true;
+    }
+
+    if (options.data !== undefined) hasCriteria = true;
+
+    return { conditions, params, hasCriteria };
+  }
+
+  async saveJobState(job: JobParameters, options: JobRepositoryOptions | undefined): Promise<void> {
+    if (!job._id) throw new Error('Cannot save job state without job ID');
+
+    const result = await exec(
+      this.client,
+      `UPDATE ${this.table}
+       SET locked_at = ?,
+           next_run_at = ?,
+           last_run_at = ?,
+           progress = ?,
+           fail_reason = ?,
+           fail_count = ?,
+           failed_at = ?,
+           last_finished_at = ?,
+           last_modified_by = ?,
+           updated_at = ?
+       WHERE id = ? AND name = ?`,
+      [
+        toMs(job.lockedAt),
+        toMs(job.nextRunAt),
+        toMs(job.lastRunAt),
+        job.progress ?? null,
+        job.failReason ?? null,
+        job.failCount ?? null,
+        toMs(job.failedAt),
+        toMs(job.lastFinishedAt),
+        options?.lastModifiedBy ?? null,
+        Date.now(),
+        job._id.toString(),
+        job.name,
+      ]
+    );
+
+    if (result.rowsAffected !== 1) {
+      throw new Error(`job ${job._id} (name: ${job.name}) no longer exists in the database and cannot be updated`);
+    }
+  }
+
+  async unlockJob(job: JobParameters): Promise<void> {
+    if (!job._id) return;
+    await exec(
+      this.client,
+      `UPDATE ${this.table} SET locked_at = NULL, updated_at = ? WHERE id = ? AND next_run_at IS NOT NULL`,
+      [Date.now(), job._id.toString()]
+    );
+  }
+
+  async unlockJobs(jobIds: (JobId | string)[]): Promise<void> {
+    if (jobIds.length === 0) return;
+    const ids = jobIds.map((id) => id.toString());
+    for (const part of chunk(ids, 500)) {
+      await exec(
+        this.client,
+        `UPDATE ${this.table} SET locked_at = NULL, updated_at = ? WHERE id IN (${part.map(() => '?').join(',')})`,
+        [Date.now(), ...part]
+      );
+    }
+  }
+
+  async lockJob(job: JobParameters, options: JobRepositoryOptions | undefined): Promise<JobParameters | undefined> {
+    if (!job._id) return undefined;
+
+    const orderBy = this.schedulerOrderBy();
+    const nextRunAt = toMs(job.nextRunAt);
+    const result = await exec(
+      this.client,
+      `UPDATE ${this.table}
+       SET locked_at = ?, last_modified_by = ?, updated_at = ?
+       WHERE id = (
+         SELECT id FROM ${this.table}
+         WHERE id = ? AND name = ? AND locked_at IS NULL AND next_run_at = ? AND disabled = 0
+         ORDER BY ${orderBy}
+         LIMIT 1
+       )
+         AND name = ?
+         AND locked_at IS NULL
+         AND next_run_at = ?
+         AND disabled = 0
+       RETURNING *`,
+      [
+        Date.now(),
+        options?.lastModifiedBy ?? null,
+        Date.now(),
+        job._id.toString(),
+        job.name,
+        nextRunAt,
+        job.name,
+        nextRunAt,
+      ]
+    );
+
+    if (result.rows.length === 0) return undefined;
+    return this.rowToJob(result.rows[0] as unknown as SQLiteJobRow);
+  }
+
+  async getNextJobToRun(
+    jobName: string,
+    nextScanAt: Date,
+    lockDeadline: Date,
+    now: Date | undefined,
+    options: JobRepositoryOptions | undefined
+  ): Promise<JobParameters | undefined> {
+    const lockTime = (now ?? new Date()).getTime();
+    const nextScanMs = nextScanAt.getTime();
+    const lockDeadlineMs = lockDeadline.getTime();
+    const orderBy = this.schedulerOrderBy();
+    const runnable = '(locked_at IS NULL AND next_run_at IS NOT NULL AND next_run_at <= ?) OR locked_at <= ?';
+
+    const result = await exec(
+      this.client,
+      `UPDATE ${this.table}
+       SET locked_at = ?, last_modified_by = ?, updated_at = ?
+       WHERE id = (
+         SELECT id FROM ${this.table}
+         WHERE name = ? AND disabled = 0 AND (${runnable})
+         ORDER BY ${orderBy}
+         LIMIT 1
+       )
+         AND name = ?
+         AND disabled = 0
+         AND (${runnable})
+       RETURNING *`,
+      [
+        lockTime,
+        options?.lastModifiedBy ?? null,
+        lockTime,
+        jobName,
+        nextScanMs,
+        lockDeadlineMs,
+        jobName,
+        nextScanMs,
+        lockDeadlineMs,
+      ]
+    );
+
+    if (result.rows.length === 0) return undefined;
+    return this.rowToJob(result.rows[0] as unknown as SQLiteJobRow);
+  }
+
+  private schedulerOrderBy(): string {
+    return this.defaultOrderBy();
+  }
+
+  async saveJob<DATA = unknown>(
+    job: JobParameters<DATA>,
+    options: JobRepositoryOptions | undefined
+  ): Promise<JobParameters<DATA>> {
+    const { _id, unique, uniqueOpts, ...props } = job;
+    const lastModifiedBy = options?.lastModifiedBy ?? null;
+
+    if (_id) {
+      const row = await this.updateJobById(this.client, _id.toString(), props, lastModifiedBy);
+      if (row) return this.rowToJob<DATA>(row);
+      return job;
+    }
+
+    if (props.type === 'single') {
+      const row = await this.saveSingle(this.client, props, lastModifiedBy);
+      return this.rowToJob<DATA>(row);
+    }
+
+    if (unique) {
+      return this.saveWithUnique(props, unique, uniqueOpts, lastModifiedBy);
+    }
+
+    const row = await this.insertJob(this.client, props, lastModifiedBy);
+    return this.rowToJob<DATA>(row);
+  }
+
+  private async updateJobById<DATA>(
+    executor: SQLiteExecutor,
+    id: string,
+    props: Omit<JobParameters<DATA>, '_id' | 'unique' | 'uniqueOpts'>,
+    lastModifiedBy: string | null
+  ): Promise<SQLiteJobRow | undefined> {
+    const result = await exec(
+      executor,
+      `UPDATE ${this.table}
+       SET name = ?, priority = ?, next_run_at = ?, type = ?, repeat_timezone = ?, repeat_interval = ?,
+           data = ?, repeat_at = ?, disabled = COALESCE(?,disabled), fork = COALESCE(?,fork),
+           fail_reason = COALESCE(?,fail_reason), fail_count = COALESCE(?,fail_count), failed_at = COALESCE(?,failed_at),
+           locked_at = COALESCE(?,locked_at), last_run_at = COALESCE(?,last_run_at),
+           last_finished_at = COALESCE(?,last_finished_at), progress = COALESCE(?,progress),
+           debounce_started_at = COALESCE(?,debounce_started_at),
+           last_modified_by = ?, start_date = ?, end_date = ?, skip_days = ?, updated_at = ?
+       WHERE id = ?
+       RETURNING *`,
+      [
+        props.name,
+        props.priority,
+        toMs(props.nextRunAt),
+        props.type,
+        props.repeatTimezone ?? null,
+        props.repeatInterval ?? null,
+        JSON.stringify(props.data ?? null),
+        props.repeatAt ?? null,
+        props.disabled === undefined ? null : props.disabled ? 1 : 0,
+        props.fork === undefined ? null : props.fork ? 1 : 0,
+        props.failReason ?? null,
+        props.failCount ?? null,
+        toMs(props.failedAt),
+        toMs(props.lockedAt),
+        toMs(props.lastRunAt),
+        toMs(props.lastFinishedAt),
+        props.progress ?? null,
+        toMs(props.debounceStartedAt),
+        lastModifiedBy,
+        toMs(props.startDate),
+        toMs(props.endDate),
+        props.skipDays ? JSON.stringify(props.skipDays) : null,
+        Date.now(),
+        id,
+      ]
+    );
+    return result.rows[0] as unknown as SQLiteJobRow | undefined;
+  }
+
+  private async saveSingle<DATA>(
+    executor: SQLiteExecutor,
+    props: Omit<JobParameters<DATA>, '_id' | 'unique' | 'uniqueOpts'>,
+    lastModifiedBy: string | null
+  ): Promise<SQLiteJobRow> {
+    const now = Date.now();
+    const shouldProtectNextRunAt =
+      props.nextRunAt !== null && props.nextRunAt !== undefined && toMs(props.nextRunAt)! <= now;
+    const nextRunAtSQL = shouldProtectNextRunAt
+      ? `COALESCE(${this.table}.next_run_at, excluded.next_run_at)`
+      : 'excluded.next_run_at';
+
+    const result = await exec(
+      executor,
+      `INSERT INTO ${this.table} (
+         id, name, priority, next_run_at, type, repeat_timezone, repeat_interval, data, repeat_at,
+         disabled, fork, last_modified_by, start_date, end_date, skip_days, fail_reason, fail_count, failed_at,
+         locked_at, last_run_at, last_finished_at, progress, debounce_started_at,
+         created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(name) WHERE type = 'single'
+       DO UPDATE SET
+         priority = excluded.priority,
+         next_run_at = ${nextRunAtSQL},
+         repeat_timezone = excluded.repeat_timezone,
+         repeat_interval = excluded.repeat_interval,
+         data = excluded.data,
+         repeat_at = excluded.repeat_at,
+         disabled = COALESCE(?, ${this.table}.disabled),
+         fork = excluded.fork,
+         last_modified_by = excluded.last_modified_by,
+         start_date = excluded.start_date,
+         end_date = excluded.end_date,
+         skip_days = excluded.skip_days,
+         fail_reason = COALESCE(excluded.fail_reason,${this.table}.fail_reason),
+         fail_count = COALESCE(excluded.fail_count,${this.table}.fail_count),
+         failed_at = COALESCE(excluded.failed_at,${this.table}.failed_at),
+         locked_at = COALESCE(excluded.locked_at,${this.table}.locked_at),
+         last_run_at = COALESCE(excluded.last_run_at,${this.table}.last_run_at),
+         last_finished_at = COALESCE(excluded.last_finished_at,${this.table}.last_finished_at),
+         progress = COALESCE(excluded.progress,${this.table}.progress),
+         debounce_started_at = COALESCE(excluded.debounce_started_at,${this.table}.debounce_started_at),
+         updated_at = excluded.updated_at
+       RETURNING *`,
+      [
+        randomUUID(),
+        props.name,
+        props.priority,
+        toMs(props.nextRunAt),
+        'single',
+        props.repeatTimezone ?? null,
+        props.repeatInterval ?? null,
+        JSON.stringify(props.data ?? null),
+        props.repeatAt ?? null,
+        props.disabled ? 1 : 0,
+        props.fork ? 1 : 0,
+        lastModifiedBy,
+        toMs(props.startDate),
+        toMs(props.endDate),
+        props.skipDays ? JSON.stringify(props.skipDays) : null,
+        props.failReason ?? null,
+        props.failCount ?? null,
+        toMs(props.failedAt),
+        toMs(props.lockedAt),
+        toMs(props.lastRunAt),
+        toMs(props.lastFinishedAt),
+        props.progress ?? null,
+        toMs(props.debounceStartedAt),
+        now,
+        now,
+        props.disabled === undefined ? null : props.disabled ? 1 : 0,
+      ]
+    );
+
+    return result.rows[0] as unknown as SQLiteJobRow;
+  }
+
+  private async insertJob<DATA>(
+    executor: SQLiteExecutor,
+    props: Omit<JobParameters<DATA>, '_id' | 'unique' | 'uniqueOpts'>,
+    lastModifiedBy: string | null
+  ): Promise<SQLiteJobRow> {
+    const now = Date.now();
+    const id = randomUUID();
+    const result = await exec(
+      executor,
+      `INSERT INTO ${this.table} (
+         id, name, priority, next_run_at, type, repeat_timezone, repeat_interval, data, repeat_at,
+         disabled, fork, last_modified_by, start_date, end_date, skip_days, fail_reason, fail_count, failed_at,
+         locked_at, last_run_at, last_finished_at, progress, debounce_started_at,
+         created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       RETURNING *`,
+      [
+        id,
+        props.name,
+        props.priority,
+        toMs(props.nextRunAt),
+        props.type,
+        props.repeatTimezone ?? null,
+        props.repeatInterval ?? null,
+        JSON.stringify(props.data ?? null),
+        props.repeatAt ?? null,
+        props.disabled ? 1 : 0,
+        props.fork ? 1 : 0,
+        lastModifiedBy,
+        toMs(props.startDate),
+        toMs(props.endDate),
+        props.skipDays ? JSON.stringify(props.skipDays) : null,
+        props.failReason ?? null,
+        props.failCount ?? null,
+        toMs(props.failedAt),
+        toMs(props.lockedAt),
+        toMs(props.lastRunAt),
+        toMs(props.lastFinishedAt),
+        props.progress ?? null,
+        toMs(props.debounceStartedAt),
+        now,
+        now,
+      ]
+    );
+
+    return result.rows[0] as unknown as SQLiteJobRow;
+  }
+
+  private async saveWithUnique<DATA>(
+    props: Omit<JobParameters<DATA>, '_id' | 'unique' | 'uniqueOpts'>,
+    unique: Record<string, unknown>,
+    uniqueOpts: UniqueOpts | undefined,
+    lastModifiedBy: string | null
+  ): Promise<JobParameters<DATA>> {
+    const tx = await this.client.transaction('write');
+    try {
+      const existing = await this.findUnique(tx, props.name, unique);
+      if (existing) {
+        if (uniqueOpts?.insertOnly && !uniqueOpts.debounce) {
+          await tx.commit();
+          return this.rowToJob<DATA>(existing);
+        }
+
+        const updated = await this.updateUnique(tx, existing, props, uniqueOpts?.debounce, lastModifiedBy);
+        await tx.commit();
+        return this.rowToJob<DATA>(updated);
+      }
+
+      const row = await this.insertUnique(tx, props, uniqueOpts?.debounce, lastModifiedBy);
+      await tx.commit();
+      return this.rowToJob<DATA>(row);
+    } catch (error) {
+      try {
+        await tx.rollback();
+      } catch {
+        // rollback failed; preserve original error
+      }
+      throw error;
+    } finally {
+      tx.close();
+    }
+  }
+
+  private async findUnique(
+    executor: SQLiteExecutor,
+    name: string,
+    unique: Record<string, unknown>
+  ): Promise<SQLiteJobRow | undefined> {
+    const { conditions, params } = this.buildUniqueWhere(name, unique);
+    const result = await exec(
+      executor,
+      `SELECT * FROM ${this.table} WHERE ${conditions.join(' AND ')} LIMIT 1`,
+      params
+    );
+    return result.rows[0] as unknown as SQLiteJobRow | undefined;
+  }
+
+  private buildUniqueWhere(name: string, unique: Record<string, unknown>): { conditions: string[]; params: InValue[] } {
+    const conditions = ['name = ?'];
+    const params: InValue[] = [name];
+
+    for (const [key, value] of Object.entries(unique)) {
+      if (key.startsWith('data.')) {
+        const dataPath = key.substring(5);
+        if (value === null || value === undefined) {
+          conditions.push('json_extract(data, ?) IS NULL');
+          params.push(`$.${dataPath}`);
+        } else {
+          conditions.push('json_extract(data, ?) = ?');
+          params.push(`$.${dataPath}`);
+          params.push(uniqueValueForJsonExtract(value));
+        }
+      } else {
+        const columnName = camelToSnake(key);
+        if (!UNIQUE_QUERYABLE_COLUMNS.has(columnName)) {
+          throw new Error(`Invalid unique constraint field: "${key}"`);
+        }
+        conditions.push(`${columnName} = ?`);
+        params.push(toBindable(value));
+      }
+    }
+
+    return { conditions, params };
+  }
+
+  private async updateUnique<DATA>(
+    executor: SQLiteExecutor,
+    existing: SQLiteJobRow,
+    props: Omit<JobParameters<DATA>, '_id' | 'unique' | 'uniqueOpts'>,
+    debounce: DebounceOptions | undefined,
+    lastModifiedBy: string | null
+  ): Promise<SQLiteJobRow> {
+    const now = new Date();
+    let nextRunAt = toMs(props.nextRunAt);
+    let debounceStartedAt: number | null = null;
+
+    if (debounce) {
+      const existingDebounceStartedAt = num(existing.debounce_started_at) ?? now.getTime();
+      const timeSinceStart = now.getTime() - existingDebounceStartedAt;
+
+      if (debounce.strategy === 'leading') {
+        if (timeSinceStart >= debounce.delay) {
+          nextRunAt = now.getTime();
+          debounceStartedAt = now.getTime();
+        } else {
+          nextRunAt = num(existing.next_run_at);
+          debounceStartedAt = existingDebounceStartedAt;
+        }
+      } else {
+        if (debounce.maxWait && timeSinceStart >= debounce.maxWait) {
+          nextRunAt = now.getTime();
+          debounceStartedAt = null;
+        } else {
+          nextRunAt = now.getTime() + debounce.delay;
+          if (debounce.maxWait) {
+            const deadline = existingDebounceStartedAt + debounce.maxWait;
+            if (nextRunAt > deadline) nextRunAt = deadline;
+          }
+          debounceStartedAt = existingDebounceStartedAt;
+        }
+      }
+    }
+
+    const result = await exec(
+      executor,
+      `UPDATE ${this.table}
+       SET priority = ?, next_run_at = ?, type = ?, repeat_timezone = ?, repeat_interval = ?, data = ?,
+           repeat_at = ?, disabled = COALESCE(?,disabled), fork = ?,
+           locked_at = COALESCE(?,locked_at), last_run_at = COALESCE(?,last_run_at),
+           last_finished_at = COALESCE(?,last_finished_at), progress = COALESCE(?,progress),
+           fail_reason = COALESCE(?,fail_reason), fail_count = COALESCE(?,fail_count), failed_at = COALESCE(?,failed_at),
+           last_modified_by = ?, debounce_started_at = ?,
+           start_date = ?, end_date = ?, skip_days = ?, updated_at = ?
+       WHERE id = ?
+       RETURNING *`,
+      [
+        props.priority,
+        nextRunAt,
+        props.type,
+        props.repeatTimezone ?? null,
+        props.repeatInterval ?? null,
+        JSON.stringify(props.data ?? null),
+        props.repeatAt ?? null,
+        props.disabled === undefined ? null : props.disabled ? 1 : 0,
+        props.fork ? 1 : 0,
+        toMs(props.lockedAt),
+        toMs(props.lastRunAt),
+        toMs(props.lastFinishedAt),
+        props.progress ?? null,
+        props.failReason ?? null,
+        props.failCount ?? null,
+        toMs(props.failedAt),
+        lastModifiedBy,
+        debounceStartedAt,
+        toMs(props.startDate),
+        toMs(props.endDate),
+        props.skipDays ? JSON.stringify(props.skipDays) : null,
+        Date.now(),
+        existing.id,
+      ]
+    );
+
+    return result.rows[0] as unknown as SQLiteJobRow;
+  }
+
+  private async insertUnique<DATA>(
+    executor: SQLiteExecutor,
+    props: Omit<JobParameters<DATA>, '_id' | 'unique' | 'uniqueOpts'>,
+    debounce: DebounceOptions | undefined,
+    lastModifiedBy: string | null
+  ): Promise<SQLiteJobRow> {
+    const now = Date.now();
+    let nextRunAt = toMs(props.nextRunAt);
+    let debounceStartedAt: number | null = null;
+
+    if (debounce) {
+      debounceStartedAt = now;
+      if (debounce.strategy === 'leading') {
+        // keep original nextRunAt
+      } else {
+        nextRunAt = now + (debounce.maxWait ? Math.min(debounce.delay, debounce.maxWait) : debounce.delay);
+      }
+    }
+
+    const result = await exec(
+      executor,
+      `INSERT INTO ${this.table} (
+         id, name, priority, next_run_at, type, repeat_timezone, repeat_interval, data, repeat_at,
+         disabled, fork, locked_at, last_run_at, last_finished_at, last_modified_by, debounce_started_at,
+         start_date, end_date, skip_days, fail_reason, fail_count, failed_at, progress, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       RETURNING *`,
+      [
+        randomUUID(),
+        props.name,
+        props.priority,
+        nextRunAt,
+        props.type,
+        props.repeatTimezone ?? null,
+        props.repeatInterval ?? null,
+        JSON.stringify(props.data ?? null),
+        props.repeatAt ?? null,
+        props.disabled ? 1 : 0,
+        props.fork ? 1 : 0,
+        toMs(props.lockedAt),
+        toMs(props.lastRunAt),
+        toMs(props.lastFinishedAt),
+        lastModifiedBy,
+        debounceStartedAt,
+        toMs(props.startDate),
+        toMs(props.endDate),
+        props.skipDays ? JSON.stringify(props.skipDays) : null,
+        props.failReason ?? null,
+        props.failCount ?? null,
+        toMs(props.failedAt),
+        props.progress ?? null,
+        now,
+        now,
+      ]
+    );
+
+    return result.rows[0] as unknown as SQLiteJobRow;
+  }
+}
+
+function chunk<T>(items: T[], size: number): T[][] {
+  const result: T[][] = [];
+  for (let index = 0; index < items.length; index += size) {
+    result.push(items.slice(index, index + size));
+  }
+  return result;
+}
+
+export type { JobParameters, JobRepositoryOptions, JobRepository, RemoveJobsOptions };

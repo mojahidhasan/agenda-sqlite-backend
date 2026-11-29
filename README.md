@@ -39,9 +39,13 @@ Agenda
 
 ## Install
 
+Assumes Agenda `^6.2.8` is already installed.
+
 ```bash
-npm install agenda agenda-sqlite-backend @libsql/client
+npm install agenda-sqlite-backend
 ```
+
+`@libsql/client` is included. Install it separately only when you want to create your own client and import it directly.
 
 ## Quick start
 

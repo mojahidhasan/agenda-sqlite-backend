@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.1.2] - 2026-12-07
+
+### Changed
+
+- Improved npm discoverability: expanded keywords and description, and added homepage and bugs links.
+
+### Security
+
+- Bumped dev dependencies `cross-spawn` to 7.1.2 and `minimatch` to 11.0.10 to clear Dependabot audit alerts.
+
 ## [0.1.1] - 2026-11-30
 
 ### Changed

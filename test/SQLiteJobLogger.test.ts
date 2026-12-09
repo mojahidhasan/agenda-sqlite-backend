@@ -312,6 +312,23 @@ describe('SQLiteJobLogger', () => {
     }
   });
 
+  it('does not re-run schema DDL when setClient gets the same client', async () => {
+    await logger.log({ timestamp: new Date(), level: 'info', event: 'start', jobName: 'a', message: 'm' });
+    let ddl = 0;
+    const base = sqlite.client;
+    const wrapped = {
+      execute: async (statement: { sql: string } | string) => {
+        const sql = typeof statement === 'string' ? statement : statement.sql;
+        if (sql.trim().toUpperCase().startsWith('CREATE')) ddl++;
+        return base.execute(statement as never);
+      },
+    } as unknown as Client;
+    (logger as unknown as { client: Client }).client = wrapped; // same schema already initialized
+    await logger.setClient(wrapped);
+    await logger.log({ timestamp: new Date(), level: 'info', event: 'start', jobName: 'a', message: 'm2' });
+    expect(ddl).toBe(0);
+  });
+
   it('deletes logs older than retention when configured', async () => {
     const retaining = new SQLiteJobLogger({
       client: sqlite.client,

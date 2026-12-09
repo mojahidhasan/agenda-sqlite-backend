@@ -312,7 +312,12 @@ describe('SQLiteJobRepository', () => {
 
   it('unique save update persists processor-managed fields', async () => {
     const unique = { 'data.userId': 7 };
-    const first = await repository.saveJob(makeJob({ data: { userId: 7 }, unique }), undefined);
+    const startDate = new Date('2026-01-10T00:00:00.000Z');
+    const endDate = new Date('2026-02-10T00:00:00.000Z');
+    const first = await repository.saveJob(
+      makeJob({ data: { userId: 7 }, unique, startDate, endDate, skipDays: [0, 6] }),
+      undefined
+    );
     const lockedAt = new Date('2026-03-05T00:00:00.000Z');
     const lastRunAt = new Date('2026-03-06T00:00:00.000Z');
 
@@ -325,6 +330,9 @@ describe('SQLiteJobRepository', () => {
     expect(updated.lockedAt!.toISOString()).toBe(lockedAt.toISOString());
     expect(updated.lastRunAt!.toISOString()).toBe(lastRunAt.toISOString());
     expect(updated.progress).toBe(33);
+    expect(updated.startDate!.toISOString()).toBe(startDate.toISOString());
+    expect(updated.endDate!.toISOString()).toBe(endDate.toISOString());
+    expect(updated.skipDays).toEqual([0, 6]);
   });
 
   it('saveJob with a removed _id returns the original job and does not insert a duplicate', async () => {
@@ -494,6 +502,39 @@ describe('SQLiteJobRepository', () => {
     const saved = await repository.saveJob(makeJob({ name: 'fork-single', type: 'single', fork: true }), undefined);
     await repository.saveJob(makeJob({ name: 'fork-single', type: 'single' }), undefined);
     expect((await repository.getJobById(saved._id!.toString()))!.fork).toBe(true);
+  });
+
+  it('keeps optional dates and skip days when a single job is re-saved', async () => {
+    const startDate = new Date('2026-01-01');
+    const endDate = new Date('2026-02-01');
+    const saved = await repository.saveJob(
+      makeJob({ name: 'dates-single', type: 'single', startDate, endDate, skipDays: [0, 6] }),
+      undefined
+    );
+    const updated = await repository.saveJob(makeJob({ name: 'dates-single', type: 'single' }), undefined);
+    expect(updated._id!.toString()).toBe(saved._id!.toString());
+    expect(updated.startDate!.toISOString()).toBe(startDate.toISOString());
+    expect(updated.endDate!.toISOString()).toBe(endDate.toISOString());
+    expect(updated.skipDays).toEqual([0, 6]);
+  });
+
+  it('keeps optional dates and skip days on a partial update', async () => {
+    const saved = await repository.saveJob(
+      makeJob({
+        name: 'partial',
+        startDate: new Date('2026-01-01'),
+        endDate: new Date('2026-02-01'),
+        skipDays: [0, 6],
+      }),
+      undefined
+    );
+    const updated = await repository.saveJob(
+      { _id: saved._id, name: 'partial', priority: 1, nextRunAt: null, type: 'normal', data: {} },
+      undefined
+    );
+    expect(updated.startDate!.toISOString()).toBe(new Date('2026-01-01').toISOString());
+    expect(updated.endDate!.toISOString()).toBe(new Date('2026-02-01').toISOString());
+    expect(updated.skipDays).toEqual([0, 6]);
   });
 
   it('stores updated_at with millisecond resolution', async () => {

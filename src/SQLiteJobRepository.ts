@@ -719,7 +719,8 @@ export class SQLiteJobRepository implements JobRepository {
            locked_at = COALESCE(?,locked_at), last_run_at = COALESCE(?,last_run_at),
            last_finished_at = COALESCE(?,last_finished_at), progress = COALESCE(?,progress),
            debounce_started_at = COALESCE(?,debounce_started_at),
-           last_modified_by = ?, start_date = ?, end_date = ?, skip_days = ?, updated_at = ?
+           last_modified_by = ?, start_date = COALESCE(?,start_date), end_date = COALESCE(?,end_date),
+           skip_days = COALESCE(?,skip_days), updated_at = ?
        WHERE id = ?
        RETURNING *`,
       [
@@ -824,9 +825,9 @@ export class SQLiteJobRepository implements JobRepository {
          disabled = COALESCE(?, ${this.table}.disabled),
          fork = COALESCE(?, ${this.table}.fork),
          last_modified_by = excluded.last_modified_by,
-         start_date = excluded.start_date,
-         end_date = excluded.end_date,
-         skip_days = excluded.skip_days,
+         start_date = COALESCE(excluded.start_date, ${this.table}.start_date),
+         end_date = COALESCE(excluded.end_date, ${this.table}.end_date),
+         skip_days = COALESCE(excluded.skip_days, ${this.table}.skip_days),
          fail_reason = COALESCE(excluded.fail_reason,${this.table}.fail_reason),
          fail_count = COALESCE(excluded.fail_count,${this.table}.fail_count),
          failed_at = COALESCE(excluded.failed_at,${this.table}.failed_at),
@@ -998,7 +999,8 @@ export class SQLiteJobRepository implements JobRepository {
            last_finished_at = COALESCE(?,last_finished_at), progress = COALESCE(?,progress),
            fail_reason = COALESCE(?,fail_reason), fail_count = COALESCE(?,fail_count), failed_at = COALESCE(?,failed_at),
            last_modified_by = ?, debounce_started_at = ?,
-           start_date = ?, end_date = ?, skip_days = ?, updated_at = ?
+           start_date = COALESCE(?,start_date), end_date = COALESCE(?,end_date),
+           skip_days = COALESCE(?,skip_days), updated_at = ?
        WHERE id = ?
        RETURNING *`,
       [

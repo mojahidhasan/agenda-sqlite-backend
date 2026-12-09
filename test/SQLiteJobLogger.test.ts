@@ -292,4 +292,23 @@ describe('SQLiteJobLogger', () => {
     });
     await expect(logger.getLogs()).rejects.toThrow(/invalid stored JSON/i);
   });
+
+  it('creates schema on a swapped client', async () => {
+    const other = await mockSQLite();
+    try {
+      await logger.log({ timestamp: new Date(), level: 'info', event: 'start', jobName: 'a', message: 'seed' });
+      await logger.setClient(other.client);
+      await logger.log({
+        timestamp: new Date(),
+        level: 'info',
+        event: 'start',
+        jobName: 'a',
+        message: 'm2',
+      });
+      const isolated = new SQLiteJobLogger({ client: other.client, ensureSchema: false });
+      expect((await isolated.getLogs()).total).toBe(1);
+    } finally {
+      await other.disconnect();
+    }
+  });
 });

@@ -50,6 +50,7 @@ export class SQLiteJobLogger implements JobLogger {
 
   async setClient(client: Client): Promise<void> {
     this.client = client;
+    this.initialized = false;
   }
 
   private async ensureInitialized(): Promise<void> {

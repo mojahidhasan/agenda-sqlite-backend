@@ -345,4 +345,27 @@ describe('SQLiteNotificationChannel', () => {
     await waitFor(() => ch.state === 'reconnecting' || ch.state === 'error');
     await ch.disconnect();
   });
+
+  it('polls a swapped client from scratch', async () => {
+    const other = await mockSQLite();
+    const received: string[] = [];
+    channel.subscribe((n) => received.push(n.jobName));
+    await channel.disconnect();
+    channel.setClient(other.client);
+    await channel.connect();
+    try {
+      await channel.publish({
+        jobId: toJobId('j1'),
+        jobName: 'swapped',
+        nextRunAt: null,
+        priority: 0,
+        timestamp: new Date(),
+      });
+      await waitFor(() => received.length === 1);
+      expect(received[0]).toBe('swapped');
+    } finally {
+      await channel.disconnect();
+      await other.disconnect();
+    }
+  });
 });

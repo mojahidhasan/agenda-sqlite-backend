@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { redactMeta } from '../src/redact.js';
+import { redactMeta, sanitizeText } from '../src/redact.js';
 
 describe('redactMeta', () => {
   it('converts BigInt values to strings', () => {
@@ -46,5 +46,18 @@ describe('redactMeta', () => {
     });
 
     expect(valueChars(result)).toBeLessThanOrEqual(10001);
+  });
+
+  it('redacts uppercase sensitive keys', () => {
+    expect(redactMeta({ TOKEN: 'abc', PASSWORD: 'pw', API_KEY: 'k', TOKEN_VALUE: 'v' })).toEqual({
+      TOKEN: '[REDACTED]',
+      PASSWORD: '[REDACTED]',
+      API_KEY: '[REDACTED]',
+      TOKEN_VALUE: '[REDACTED]',
+    });
+  });
+
+  it('redacts secrets in JSON-shaped text', () => {
+    expect(sanitizeText('{"password":"hunter2","apiKey":"xyz"}')).toBe('{"password":[REDACTED],"apiKey":[REDACTED]}');
   });
 });

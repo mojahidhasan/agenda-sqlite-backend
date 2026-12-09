@@ -7,13 +7,13 @@ interface MetaBudget {
   remaining: number;
 }
 const SENSITIVE_KEY_PATTERN =
-  /(?:[Pp]assword|[Pp]asswd|[Pp]wd|[Ss]ecret|[Tt]oken|[Aa]pi[_-]?[Kk]ey|[Aa]uthorization|[Cc]redential|[Aa]uth(?:[Ee]ntication|[_-]?(?:[Tt]oken|[Hh]eader))?)(?:$|[A-Z0-9_-])/;
+  /(?:[Pp]assword|PASSWORD|[Pp]asswd|PASSWD|[Pp]wd|PWD|[Ss]ecret|SECRET|[Tt]oken|TOKEN|[Aa]pi[_-]?[Kk]ey|API[_-]?KEY|[Aa]uthorization|AUTHORIZATION|[Cc]redential|CREDENTIAL|[Aa]uth(?:[Ee]ntication|[_-]?(?:[Tt]oken|[Hh]eader))?|AUTH(?:ENTICATION|[_-]?(?:TOKEN|HEADER))?)(?:$|[A-Z0-9_-])/;
 
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/(\bBearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]'],
   [/(\bauthorization\s*:\s*)(?:(?:basic|digest|token|bearer)\s+)?[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]'],
   [
-    /(\b(?:password|passwd|pwd|secret|token|api[_-]?key|authorization)\b\s*[:=]\s*(?:Bearer\s+)?)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+    /(\b(?:password|passwd|pwd|secret|token|api[_-]?key|authorization)\b"?\s*[:=]\s*(?:Bearer\s+)?)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
     '$1[REDACTED]',
   ],
   [/(\b[a-z][a-z0-9+.-]*:\/\/[^:\s/@]+:)[^@\s/]+@/gi, '$1[REDACTED]@'],

@@ -36,13 +36,20 @@ export class SQLiteJobLogger implements JobLogger {
   private readonly table: string;
   private readonly ensureSchema: boolean;
   private readonly redactSecrets: boolean;
+  private readonly retentionMs: number;
+  private readonly cleanupIntervalMs: number;
   private initialized = false;
+  private lastCleanupAt = 0;
 
   constructor(options: SQLiteJobLoggerConfig = {}) {
     this.tableName = options.tableName ?? 'agenda_logs';
     this.table = assertTableName(this.tableName);
     this.ensureSchema = options.ensureSchema ?? true;
     this.redactSecrets = options.redactSecrets ?? true;
+    this.retentionMs = Number.isFinite(options.retentionMs) ? Math.max(0, Math.trunc(options.retentionMs!)) : 0;
+    this.cleanupIntervalMs = Number.isFinite(options.cleanupIntervalMs)
+      ? Math.max(0, Math.trunc(options.cleanupIntervalMs!))
+      : 60000;
     if (options.client) {
       this.client = options.client;
     }
@@ -91,6 +98,23 @@ export class SQLiteJobLogger implements JobLogger {
         meta ? JSON.stringify(meta) : null,
       ],
     });
+
+    await this.cleanupExpired();
+  }
+
+  private async cleanupExpired(): Promise<void> {
+    if (!this.client || this.retentionMs <= 0) return;
+    const now = Date.now();
+    if (now - this.lastCleanupAt < this.cleanupIntervalMs) return;
+    this.lastCleanupAt = now;
+
+    for (;;) {
+      const result = await this.client.execute({
+        sql: `DELETE FROM ${this.table} WHERE id IN (SELECT id FROM ${this.table} WHERE timestamp < ? ORDER BY timestamp LIMIT 500)`,
+        args: [now - this.retentionMs],
+      });
+      if (result.rowsAffected < 500) break;
+    }
   }
 
   async getLogs(query?: JobLogQuery): Promise<JobLogQueryResult> {

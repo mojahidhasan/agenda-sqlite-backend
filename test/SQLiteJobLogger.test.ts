@@ -311,4 +311,29 @@ describe('SQLiteJobLogger', () => {
       await other.disconnect();
     }
   });
+
+  it('deletes logs older than retention when configured', async () => {
+    const retaining = new SQLiteJobLogger({
+      client: sqlite.client,
+      retentionMs: 1,
+      cleanupIntervalMs: 0,
+    });
+    await retaining.log({
+      timestamp: new Date(Date.now() - 60000),
+      level: 'info',
+      event: 'start',
+      jobName: 'old',
+      message: 'old',
+    });
+    await retaining.log({
+      timestamp: new Date(),
+      level: 'info',
+      event: 'start',
+      jobName: 'new',
+      message: 'new',
+    });
+    const result = await retaining.getLogs();
+    expect(result.total).toBe(1);
+    expect(result.entries[0].jobName).toBe('new');
+  });
 });

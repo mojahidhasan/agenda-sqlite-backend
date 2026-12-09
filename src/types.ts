@@ -34,6 +34,7 @@ export interface SQLiteBackendConfig extends Omit<Config, 'url' | 'authToken'> {
   notificationCleanupIntervalMs?: number;
   notificationPollBatchSize?: number;
   notificationSource?: string;
+  logRetentionMs?: number;
 }
 
 export interface SQLiteNotificationChannelConfig extends NotificationChannelConfig {
@@ -53,6 +54,8 @@ export interface SQLiteJobLoggerConfig {
   tableName?: string;
   ensureSchema?: boolean;
   redactSecrets?: boolean;
+  retentionMs?: number;
+  cleanupIntervalMs?: number;
 }
 
 export interface SQLiteJobRow {

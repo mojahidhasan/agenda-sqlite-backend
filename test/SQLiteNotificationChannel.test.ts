@@ -349,7 +349,9 @@ describe('SQLiteNotificationChannel', () => {
   it('polls a swapped client from scratch', async () => {
     const other = await mockSQLite();
     const received: string[] = [];
-    channel.subscribe((n) => received.push(n.jobName));
+    channel.subscribe((n) => {
+      received.push(n.jobName);
+    });
     await channel.disconnect();
     channel.setClient(other.client);
     await channel.connect();
@@ -408,7 +410,9 @@ describe('SQLiteNotificationChannel', () => {
     });
     await seedChannel.connect();
     const received: string[] = [];
-    seedChannel.subscribe((n) => received.push(n.jobName));
+    seedChannel.subscribe((n) => {
+      received.push(n.jobName);
+    });
     for (let i = 0; i < 25; i++) {
       await base.execute({
         sql: 'INSERT INTO agenda_notifications_batch (channel, kind, payload, created_at) VALUES (?, ?, ?, ?)',
@@ -460,7 +464,9 @@ describe('SQLiteNotificationChannel', () => {
 
   it('delivers promptly after an idle period', async () => {
     const received: string[] = [];
-    channel.subscribe((n) => received.push(n.jobName));
+    channel.subscribe((n) => {
+      received.push(n.jobName);
+    });
     await new Promise((r) => setTimeout(r, 120));
     await channel.publish({
       jobId: toJobId('late'),

@@ -114,4 +114,11 @@ describe('SQLiteBackend', () => {
     const local = new SQLiteBackend({ url: 'http://localhost:8080' });
     await local.disconnect();
   });
+
+  it('accepts logRetentionMs and still connects', async () => {
+    const backend = new SQLiteBackend({ client: sqlite.client, logRetentionMs: 1000 });
+    await backend.connect();
+    await backend.disconnect();
+    expect(sqlite.client.closed).toBe(false);
+  });
 });

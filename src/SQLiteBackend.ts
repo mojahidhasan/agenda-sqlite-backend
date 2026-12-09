@@ -43,6 +43,7 @@ export class SQLiteBackend implements AgendaBackend {
       notificationCleanupIntervalMs,
       notificationPollBatchSize,
       notificationSource,
+      logRetentionMs,
       maxQueryLimit,
       redactSecrets,
       ...libsqlConfig
@@ -78,6 +79,7 @@ export class SQLiteBackend implements AgendaBackend {
       tableName: logTableName ?? 'agenda_logs',
       ensureSchema: schema,
       redactSecrets,
+      retentionMs: logRetentionMs,
     });
     this.logger = sqliteLogger;
 

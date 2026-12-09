@@ -126,6 +126,7 @@ const backend = new SQLiteBackend({ client });
 | `notificationRetentionMs`       | `86400000` (24 hours)                    | The backend deletes delivered notification rows older than this. `0` disables cleanup.                                                               |
 | `notificationCleanupIntervalMs` | `60000`                                  | Minimum gap between cleanup deletes.                                                                                                                 |
 | `notificationSource`            | unset                                    | Agenda uses its own instance name when present; leave unset to avoid duplicate local lifecycle events.                                               |
+| `logRetentionMs`                | `0` (disabled)                           | Delete log rows older than this on a timer during `log()`. `0` keeps logs until `clearLogs()` is called.                                             |
 
 ## `SQLiteBackend`
 

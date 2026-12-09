@@ -240,9 +240,9 @@ Set `redactSecrets: false` only for trusted data.
 
 ### Tune notifications
 
-Notifications are off by default. Enable the built-in channel first:
+Notifications are off by default. Enable the built-in channel only if you have a specific need (see below), and read the cost warning first:
 
-> **Warning:** SQLite has no native notification support (no `LISTEN/NOTIFY`). The built-in channel works by **polling** the notifications table on every connected process (backing off when idle), which on remote Turso/libsql databases means continuous read queries. Leave notifications disabled unless you need cross-process wakeups, or supply your own `NotificationChannel`. Enabling the built-in channel prints this warning once when it connects.
+> **Warning:** SQLite has no native notification support (no `LISTEN/NOTIFY`). The built-in channel works by **polling** the notifications table on every connected process (backing off when idle), which on remote Turso/libsql databases means continuous read queries. Enabling the built-in channel prints this warning once when it connects.
 
 ```ts
 import { SQLiteBackend } from 'agenda-sqlite-backend';
@@ -262,7 +262,15 @@ const backend = new SQLiteBackend({
 
 ### What enabling notifications costs (especially on Turso)
 
-> **Warning:** SQLite has no native `LISTEN/NOTIFY`, so the built-in channel is a polling loop. Once it connects, every process keeps polling the notifications table (250 ms by default, backing off to 5 s when idle) and periodically deletes expired rows. On Turso every poll and delete counts against your plan's read and write usage, multiplied by the number of connected processes. Leave notifications off unless you need cross-process wakeups: Agenda's own scan already runs jobs, the channel only makes wakeups faster. On a local SQLite file this is cheap; on remote Turso/libsql it is not.
+> **Warning:** SQLite has no native `LISTEN/NOTIFY`, so the built-in channel is a polling loop. Once it connects, every process keeps polling the notifications table (250 ms by default, backing off to 5 s when idle) and periodically deletes expired rows. On Turso every poll and delete counts against your plan's read and write usage, multiplied by the number of connected processes. On a local SQLite file this is cheap; on remote Turso/libsql it is not.
+
+Enable it (or supply your own `NotificationChannel`) only if you need one of these:
+
+- **Fast cross-process wakeups.** A job saved by one process (an API server, a CLI) should start in workers immediately, not after Agenda's next scan (up to ~5 s by default). Matters when many Agenda instances share one database and latency is visible to users.
+- **Job state events across processes.** You consume `start`/`progress`/`success`/`fail`/`retry` events via `subscribeState` for a dashboard, metrics, or monitoring.
+- **A dashboard or admin tool** that should react to queue changes as they happen.
+
+You do not need it if you run a single process (Agenda emits those events in-process already), if a few seconds of delay is fine, or if you are on a read-limited Turso plan and polling would eat your budget. Agenda's own scan runs jobs without the channel; the channel only makes wakeups faster.
 
 Also note:
 

@@ -47,8 +47,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
-    "test:debug": "DEBUG=agenda:**,-agenda:internal:** vitest run",
-    "verify:properties": "npm run build && node verify/property-checker.mjs && npx vitest run test/SQLiteJobRepository.test.ts test/SQLiteBackend.test.ts test/SQLiteJobLogger.test.ts test/SQLiteNotificationChannel.test.ts test/schema.test.ts"
+    "test:debug": "DEBUG=agenda:**,-agenda:internal:** vitest run"
   },
   "keywords": [
     "agenda",

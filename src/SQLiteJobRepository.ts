@@ -98,7 +98,9 @@ function parseJson(value: string | null, context?: string): unknown {
     return JSON.parse(value);
   } catch (error) {
     if (context) {
-      throw new Error(`Invalid stored JSON in ${context}: ${error instanceof Error ? error.message : String(error)}`);
+      throw new Error(`Invalid stored JSON in ${context}: ${error instanceof Error ? error.message : String(error)}`, {
+        cause: error,
+      });
     }
     return null;
   }

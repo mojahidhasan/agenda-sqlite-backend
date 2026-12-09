@@ -18,7 +18,7 @@ Agenda
 
 - Local SQLite files, `:memory:`, and libsql/Turso. `authToken` works only with `libsql:`, `https:`, or `wss:` URLs.
 - Implements `AgendaBackend` with `JobRepository`, `JobLogger`, and an optional `NotificationChannel`.
-- Durable notification outbox with polling. Subscriptions and pending rows survive reconnect.
+- Optional durable notification outbox with polling (off by default; enable with `disableNotifications: false`). Subscriptions and pending rows survive reconnect.
 - The backend redacts secrets in logs and errors by default, parameterizes SQL values, and quotes table names.
 - Reads stay bounded: `queryJobs` honors `maxQueryLimit`, `getLogs` caps `limit`, and polling uses fixed batches.
 
@@ -63,6 +63,8 @@ await agenda.now('sendEmail', { to: 'ops@example.com' });
 const { jobs, total } = await agenda.queryJobs({ name: 'sendEmail' });
 console.log(total, jobs[0].data.to); // 1, "ops@example.com"
 ```
+
+Jobs run without a notification channel through Agenda's own polling. Cross-process wakeups need the built-in channel (`disableNotifications: false`) or your own `NotificationChannel`.
 
 ## Connections
 
@@ -119,7 +121,7 @@ const backend = new SQLiteBackend({ client });
 | `sort`                          | `{ nextRunAt: 'asc', priority: 'desc' }` | Job order.                                                                                                                                           |
 | `maxQueryLimit`                 | `1000`                                   | Hard cap for `queryJobs` page size; `limit` above the cap is clamped.                                                                                |
 | `redactSecrets`                 | `true`                                   | Redact secrets in logs and notification errors. See [Redact secrets in logs](#redact-secrets-in-logs).                                               |
-| `disableNotifications`          | `false`                                  | Turn off the built-in channel.                                                                                                                       |
+| `disableNotifications`          | `true`                                   | Built-in channel is created only when set to `false` (or when `notificationChannel` is supplied).                                                    |
 | `notificationChannel`           | —                                        | External `NotificationChannel`.                                                                                                                      |
 | `notificationPollIntervalMs`    | `250`                                    | Poll interval.                                                                                                                                       |
 | `notificationPollBatchSize`     | `500`                                    | Maximum rows read per poll.                                                                                                                          |
@@ -135,7 +137,7 @@ const backend = new SQLiteBackend({ client });
 | `name`                | `'SQLite'`                                                                                                                                                                    |
 | `repository`          | `SQLiteJobRepository`                                                                                                                                                         |
 | `logger`              | `SQLiteJobLogger`                                                                                                                                                             |
-| `notificationChannel` | `SQLiteNotificationChannel` unless `disableNotifications`                                                                                                                     |
+| `notificationChannel` | `SQLiteNotificationChannel` only when `disableNotifications: false`; otherwise undefined unless supplied                                                                      |
 | `ownsConnection`      | —                                                                                                                                                                             |
 | `connect()`           | —                                                                                                                                                                             |
 | `disconnect()`        | Closes an owned `@libsql/client`. Agenda `stop()` disconnects the notification channel; `SQLiteBackend.disconnect()` also disconnects a built-in `SQLiteNotificationChannel`. |
@@ -238,11 +240,14 @@ Set `redactSecrets: false` only for trusted data.
 
 ### Tune notifications
 
+Notifications are off by default. Enable the built-in channel first:
+
 ```ts
 import { SQLiteBackend } from 'agenda-sqlite-backend';
 
 const backend = new SQLiteBackend({
   url: 'file:./jobs.db',
+  disableNotifications: false,
   notificationPollIntervalMs: 500,
   notificationPollBatchSize: 100,
   notificationRetentionMs: 3_600_000,
@@ -254,6 +259,8 @@ const backend = new SQLiteBackend({
 `notificationRetentionMs: 0` disables cleanup. See [Security](#security) before changing the retention window.
 
 ### Disable notifications
+
+Notifications are disabled by default, so single-process Agenda setups need no extra configuration and simply rely on Agenda's own polling. To disable explicitly, or to supply your own channel instead of the built-in one:
 
 ```ts
 import { Agenda, InMemoryNotificationChannel } from 'agenda';

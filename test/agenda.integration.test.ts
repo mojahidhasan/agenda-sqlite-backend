@@ -20,6 +20,7 @@ describe('Agenda integration', () => {
     const backend = new SQLiteBackend({
       client: sqlite.client,
       notificationTableName: 'agenda_notifications_integration',
+      disableNotifications: false,
     });
     const marker = randomUUID();
     const jobName = `integration-${marker}`;

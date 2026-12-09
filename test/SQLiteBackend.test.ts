@@ -27,12 +27,12 @@ describe('SQLiteBackend', () => {
     expect(backend.name).toBe('SQLite');
     expect(backend.ownsConnection).toBe(false);
     expect(backend.logger).toBeInstanceOf(SQLiteJobLogger);
-    expect(backend.notificationChannel).toBeInstanceOf(SQLiteNotificationChannel);
+    expect(backend.notificationChannel).toBeUndefined();
     expect(backend.repository).toBeDefined();
 
     await backend.connect();
     expect(backend.repository).toBeDefined();
-    expect(backend.notificationChannel).toBeDefined();
+    expect(backend.notificationChannel).toBeUndefined();
 
     const agenda = new Agenda({ backend });
     expect(agenda).toBeDefined();
@@ -61,7 +61,11 @@ describe('SQLiteBackend', () => {
   });
 
   it('does not inject a default notification source', async () => {
-    const backend = new SQLiteBackend({ client: sqlite.client, notificationTableName: 'agenda_notifications_source' });
+    const backend = new SQLiteBackend({
+      client: sqlite.client,
+      notificationTableName: 'agenda_notifications_source',
+      disableNotifications: false,
+    });
     await backend.connect();
 
     const channel = backend.notificationChannel as SQLiteNotificationChannel;
@@ -120,5 +124,22 @@ describe('SQLiteBackend', () => {
     await backend.connect();
     await backend.disconnect();
     expect(sqlite.client.closed).toBe(false);
+  });
+
+  it('creates the built-in notification channel only when explicitly enabled', async () => {
+    const enabled = new SQLiteBackend({ client: sqlite.client, disableNotifications: false });
+    expect(enabled.notificationChannel).toBeInstanceOf(SQLiteNotificationChannel);
+    await enabled.connect();
+    await enabled.disconnect();
+  });
+
+  it('keeps an external channel regardless of the disable flag', () => {
+    const channel = new InMemoryNotificationChannel();
+    const backend = new SQLiteBackend({
+      client: sqlite.client,
+      notificationChannel: channel,
+      disableNotifications: true,
+    });
+    expect(backend.notificationChannel).toBe(channel);
   });
 });

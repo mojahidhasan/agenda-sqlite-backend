@@ -85,7 +85,7 @@ export class SQLiteBackend implements AgendaBackend {
 
     if (notificationChannel) {
       this.notificationChannel = notificationChannel;
-    } else if (!disableNotifications) {
+    } else if (disableNotifications === false) {
       const channel = new SQLiteNotificationChannel({
         client: this.client,
         tableName: notificationTableName ?? 'agenda_notifications',

@@ -539,4 +539,19 @@ describe('SQLiteJobRepository', () => {
       repository.saveJob(makeJob({ unique: { 'name;DROP TABLE agenda_jobs': 'x' } }), undefined)
     ).rejects.toThrow('Invalid unique constraint field');
   });
+
+  it('unique on a null column updates instead of duplicating', async () => {
+    const unique = { lockedAt: null };
+    const first = await repository.saveJob(makeJob({ name: 'u-null', unique }), undefined);
+    const second = await repository.saveJob(makeJob({ name: 'u-null', unique }), undefined);
+    expect(second._id!.toString()).toBe(first._id!.toString());
+    expect((await repository.queryJobs({ name: 'u-null' })).total).toBe(1);
+  });
+
+  it('lockJob locks a job with null nextRunAt', async () => {
+    const saved = await repository.saveJob(makeJob({ name: 'lock-null', nextRunAt: null }), undefined);
+    const locked = await repository.lockJob(saved, undefined);
+    expect(locked).toBeDefined();
+    expect(locked!.lockedAt).toBeInstanceOf(Date);
+  });
 });

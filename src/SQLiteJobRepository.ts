@@ -617,13 +617,13 @@ export class SQLiteJobRepository implements JobRepository {
        SET locked_at = ?, last_modified_by = ?, updated_at = ?
        WHERE id = (
          SELECT id FROM ${this.table}
-         WHERE id = ? AND name = ? AND locked_at IS NULL AND next_run_at = ? AND disabled = 0
+         WHERE id = ? AND name = ? AND locked_at IS NULL AND next_run_at IS ? AND disabled = 0
          ORDER BY ${orderBy}
          LIMIT 1
        )
          AND name = ?
          AND locked_at IS NULL
-         AND next_run_at = ?
+         AND next_run_at IS ?
          AND disabled = 0
        RETURNING *`,
       [
@@ -958,8 +958,12 @@ export class SQLiteJobRepository implements JobRepository {
         if (!UNIQUE_QUERYABLE_COLUMNS.has(columnName)) {
           throw new Error(`Invalid unique constraint field: "${key}"`);
         }
-        conditions.push(`${columnName} = ?`);
-        params.push(toBindable(value));
+        if (value === null || value === undefined) {
+          conditions.push(`${columnName} IS NULL`);
+        } else {
+          conditions.push(`${columnName} = ?`);
+          params.push(toBindable(value));
+        }
       }
     }
 

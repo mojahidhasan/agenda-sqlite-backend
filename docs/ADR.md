@@ -4,18 +4,20 @@ Audience: future maintainers. This file collects the decisions behind the curren
 
 How to add a decision: append the next number, date it, and mark any record it replaces as _Superseded by ADR-XXX_. Do not rewrite history in an accepted ADR; corrections that only fix facts may be edited in place.
 
-| #       | Decision                                                                         | Status                                                   |
-| ------- | -------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| ADR-001 | Build a community `AgendaBackend` driver on `@libsql/client` for Agenda v6       | Accepted, 2026-11-29                                     |
-| ADR-002 | Store dates as epoch-ms integers, payloads as JSON text, flags as 0/1            | Accepted, 2026-11-29                                     |
-| ADR-003 | Claim jobs with one atomic `UPDATE … RETURNING` statement                        | Accepted, 2026-11-29                                     |
-| ADR-004 | Implement save semantics as an upsert family (by-id, single, unique+debounce)    | Accepted, 2026-11-29                                     |
-| ADR-005 | Notifications are a durable polling outbox with a per-process cursor             | Accepted, 2026-11-29                                     |
-| ADR-006 | Redact secrets by default at the log/notification boundary only                  | Accepted, 2026-11-29                                     |
-| ADR-007 | Trusted-caller boundary: no auth or tenancy in the library                       | Accepted, 2026-11-29                                     |
-| ADR-008 | `authToken` only over `libsql:`/`https:`/`wss:` URLs                             | Accepted, 2026-11-29                                     |
-| ADR-009 | Embed schema management (idempotent DDL + additive migrations + trigger)         | Accepted, 2026-11-29                                     |
-| ADR-010 | Client ownership and packaging: bundle `@libsql/client`, peer-depend on `agenda` | Accepted, 2026-11-29; install wording refined 2026-11-30 |
+| #       | Decision                                                                                | Status                                                   |
+| ------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| ADR-001 | Build a community `AgendaBackend` driver on `@libsql/client` for Agenda v6              | Accepted, 2026-11-29                                     |
+| ADR-002 | Store dates as epoch-ms integers, payloads as JSON text, flags as 0/1                   | Accepted, 2026-11-29                                     |
+| ADR-003 | Claim jobs with one atomic `UPDATE … RETURNING` statement                               | Accepted, 2026-11-29                                     |
+| ADR-004 | Implement save semantics as an upsert family (by-id, single, unique+debounce)           | Accepted, 2026-11-29                                     |
+| ADR-005 | Notifications are a durable polling outbox with a per-process cursor                    | Accepted, 2026-11-29                                     |
+| ADR-006 | Redact secrets by default at the log/notification boundary only                         | Accepted, 2026-11-29                                     |
+| ADR-007 | Trusted-caller boundary: no auth or tenancy in the library                              | Accepted, 2026-11-29                                     |
+| ADR-008 | `authToken` only over `libsql:`/`https:`/`wss:` URLs                                    | Accepted, 2026-11-29                                     |
+| ADR-009 | Embed schema management (idempotent DDL + additive migrations + trigger)                | Accepted, 2026-11-29                                     |
+| ADR-010 | Client ownership and packaging: bundle `@libsql/client`, peer-depend on `agenda`        | Accepted, 2026-11-29; install wording refined 2026-11-30 |
+| ADR-011 | Notifications opt-in by default, with a one-time polling warning                        | Accepted, 2026-12-09                                     |
+| ADR-012 | Audit corrections: SQL NULL matching, corrupt-JSON throws, fork preservation, SQL state | Accepted, 2026-12-09                                     |
 
 ---
 
@@ -118,3 +120,29 @@ How to add a decision: append the next number, date it, and mark any record it r
 **Alternatives considered:** Always requiring a caller-supplied client (simpler ownership, worse first-run experience, and the common case pays for it). Bundling Agenda as a regular dependency (version drift against the user's Agenda — the interfaces this package targets are theirs to choose).
 
 **Consequences:** Two connection shapes to test forever (owned vs adopted), and the package couples to the `@libsql/client` API surface it re-exports. Discoverability work (`320379d`: homepage, bugs link, keyword set) is packaging, not architecture, and is recorded here only because it explains the metadata now in `package.json`.
+
+---
+
+## ADR-011: Notifications opt-in by default, with a one-time polling warning
+
+**Status:** Accepted, 2026-12-09. Refines ADR-005 (the outbox mechanism itself is unchanged).
+
+**Context:** ADR-005 shipped with the built-in polling channel enabled by default. The 2026-12-09 audit found the costs of that default: every idle process polls forever (250 ms per process — millions of reads a day on a remote Turso database), the channel could crash or stall when used without an `'error'` listener, and one persistently failing handler heads-of-line blocked a process's notifications indefinitely. Most single-process users never needed the channel at all: Agenda's own polling runs their jobs.
+
+**Decision:** The built-in channel is created only when `disableNotifications: false` (or the user supplies their own `notificationChannel`, which always wins). Enabling it is now a deliberate choice, and successfully connecting it prints one `console.warn` — SQLite has no native notifications, this channel polls the table on every process, and on remote databases that is continuous read load — once per channel instance. The fixes that make the opt-in path safe landed with it: `'error'` emission never throws, handler retries are bounded (3 attempts, then the row is dropped), idle polling backs off to 5 s, and retention deletes run in batches.
+
+**Alternatives considered:** Keeping the default on and only fixing the bugs (idle fleets keep paying remote read costs for a capability most single-process apps do not use). A `debug`-namespace log instead of `console.warn` (invisible unless the user already enabled Agenda debug logging — the warning exists precisely for people who did not). An opt-out flag for the warning (more config surface for a once-per-process message).
+
+**Consequences:** Breaking change for anyone relying on default cross-process wakeups — they must set `disableNotifications: false`; everyone else silently falls back to Agenda polling. The polling costs are now paid only by users who opted in knowingly, and the warning makes the trade-off visible at startup instead of in a surprise Turso bill.
+
+## ADR-012: Audit corrections to save/query semantics
+
+**Status:** Accepted, 2026-12-09. Corrects consequences recorded in ADR-002 and ADR-004.
+
+**Context:** The 2026-12-09 audit reproduced four correctness defects in normal API use: unique matching on a null column used `= NULL` (never true, so duplicates were inserted) and `lockJob` could never lock a job with `nextRunAt: null`; re-saving a unique/single job silently cleared `fork`; corrupt stored JSON read back as `null` data, so a job could run its handler with wrong payload; and past-end pages reported `total: 0` in both `queryJobs` and `getLogs`.
+
+**Decision:** Match nulls with `IS NULL` / `IS ?`; preserve omitted `fork` exactly like `disabled` (`COALESCE` on unique and single saves); throw on malformed stored JSON naming the row (the data-removal scan stays lenient so corrupt rows can still be cleaned up by non-data criteria); fall back to a `COUNT(*)` when a page is empty; and push job-state computation into SQL (`CASE` mirroring `computeJobState`, one bound `now`) for `queryJobs` state filters and the jobs overview. Corrupt JSON _throwing_ supersedes ADR-002's recorded consequence that it "degrades to `null`".
+
+**Alternatives considered:** Leaving semantics as shipped and documenting the quirks (unique-on-nullable and fork loss corrupt job state silently — documentation does not stop duplicate runs). Rewriting the `data` containment scan to id-cursor paging in the same pass (rejected: result ordering by the requested sort must be preserved; the scan keeps `OFFSET` paging and only its state check moved to SQL).
+
+**Consequences:** The listed behaviours change (in the breaking-change release notes where public), the three insert paths share one values builder so the preserving rules live in one place, and state logic now exists twice — Agenda's `computeJobState` for returned rows and the SQL `CASE` for filtering — kept honest by tests that pin every state.

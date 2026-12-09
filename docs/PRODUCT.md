@@ -1,7 +1,7 @@
 # Product: agenda-sqlite-backend
 
 Audience: maintainers and AI agents working on this repository.
-Status snapshot: v0.1.2 (`8dbe391`, 2026-12-07), reviewed 2026-12-09 against the code and commit history. Companion docs: `ARCHITECTURE.md` (how it works), `ADR.md` (why it works this way), `README.md` (how users install and configure it).
+Status snapshot: audit-fix series on top of v0.1.2 (see CHANGELOG `[Unreleased]`), reviewed 2026-12-09 against the code and commit history. Companion docs: `ARCHITECTURE.md` (how it works), `ADR.md` (why it works this way), `README.md` (how users install and configure it).
 
 ## Problem statement
 
@@ -22,12 +22,12 @@ This package closes that gap with a community backend driver: it implements Agen
 
 The end user of the embedding application is _not_ a persona here: this library has no end-user accounts, sessions, or tenancy (see Non-goals).
 
-## Feature scope (shipped in v0.1.2)
+## Feature scope (v0.1.2 plus the audit-fix series in CHANGELOG `[Unreleased]`)
 
 - **Connections:** local SQLite file, `:memory:`, and remote libsql/Turso via `@libsql/client`; caller-supplied client or package-owned client from `url`/`authToken`. `authToken` is accepted only with `libsql:`, `https:`, or `wss:` URLs (checked for both `url` and `syncUrl`).
 - **Job repository:** full `JobRepository` surface — save (insert, update-by-id, `type:'single'` upsert, `unique`/`uniqueOpts` including `insertOnly` and leading/trailing debounce), state saves, atomic locking, stale-lock reclaim, unlock, enable/disable/remove/purge, bounded `queryJobs` with computed states, jobs overview, distinct names, queue size.
-- **Job logger:** persistent lifecycle log table with filtered, paginated reads (`getLogs` caps `limit` at 1000) and `clearLogs`.
-- **Notifications:** durable outbox table with polling (default on today — see Current defaults), job and job-state messages, subscriptions that survive reconnect, and retention cleanup of delivered rows.
+- **Job logger:** persistent lifecycle log table with filtered, paginated reads (`getLogs` caps `limit` at 1000), `clearLogs`, and opt-in retention (`logRetentionMs`) that deletes aged rows in batches.
+- **Notifications:** optional durable outbox table with polling (off by default — see Current defaults), job and job-state messages, subscriptions that survive reconnect, batched retention cleanup of delivered rows, and a one-time console warning that SQLite has no native notifications and this channel polls.
 - **Secret redaction:** on by default for log message/error/meta and notification state errors, with size caps, so credentials in errors do not land in the database in plain text.
 - **Schema exports:** `getCreateTableSQL`, index/trigger/migration/drop helpers, and `assertTableName` for users who create the schema themselves (`ensureSchema: false`).
 - **Testing helper:** `mockSQLite()` from the `./testing` subpath gives an isolated in-memory client; the package's own tests need no network or credentials.
@@ -39,20 +39,21 @@ The end user of the embedding application is _not_ a persona here: this library 
 - **Push transport.** SQLite has no `LISTEN/NOTIFY`/change streams, so notifications poll. There is no webhook, WebSocket, or external bus.
 - **A dashboard UI.** The repository and logger expose the queries Agendash-style tools need; rendering them is out of scope.
 - **A migration framework.** Schema creation is idempotent DDL plus three additive `ALTER` migrations; there are no migration files, versions table, or rollback tooling.
-- **Log retention.** Logs are deleted only when someone calls `clearLogs()`; there is no automatic expiry.
+- **Automatic log expiry by default.** Logs are kept until `clearLogs()` is called, unless the operator opts into `logRetentionMs`.
 - **Runtimes beyond Node.** `engines` requires Node `>=20.0.0`; whatever `@libsql/client` supports beyond that is not a promise this package makes.
 
 ## Current defaults (maintainers: this snapshot ages)
 
-| Setting                                | Default today                                                         |
-| -------------------------------------- | --------------------------------------------------------------------- |
-| Built-in notification channel          | **Enabled** (`disableNotifications` unset)                            |
-| Notification poll interval / batch     | 250 ms / 500 rows                                                     |
-| Notification retention                 | Delivered rows older than 24 h deleted, checked at most once a minute |
-| `ensureSchema`                         | `true`                                                                |
-| `maxQueryLimit` (`queryJobs` page cap) | 1000                                                                  |
-| `redactSecrets`                        | `true`                                                                |
-| Table names                            | `agenda_jobs`, `agenda_logs`, `agenda_notifications`                  |
+| Setting                                | Default today                                                            |
+| -------------------------------------- | ------------------------------------------------------------------------ |
+| Built-in notification channel          | **Disabled** (`disableNotifications` unset; enable with `false`)         |
+| Notification poll interval / batch     | 250 ms base, backing off to 5 s when idle / 500 rows                     |
+| Notification retention                 | Delivered rows older than 24 h deleted in batches, at most once a minute |
+| `ensureSchema`                         | `true`                                                                   |
+| `maxQueryLimit` (`queryJobs` page cap) | 1000                                                                     |
+| `redactSecrets`                        | `true`                                                                   |
+| `logRetentionMs`                       | `0` (disabled)                                                           |
+| Table names                            | `agenda_jobs`, `agenda_logs`, `agenda_notifications`                     |
 
 ## What "working" means for this product
 

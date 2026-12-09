@@ -2,6 +2,7 @@ dist/
 node_modules/
 coverage/
 .100x/
+.superpowers/
 .unslop/
 IMPLEMENTATION_PLAN.md
 package-lock.json

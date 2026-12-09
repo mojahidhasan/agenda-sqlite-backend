@@ -479,6 +479,27 @@ describe('SQLiteNotificationChannel', () => {
     expect(received[0]).toBe('late');
   });
 
+  it('reaches error state after max reconnect attempts against a dead table', async () => {
+    const dead = new SQLiteNotificationChannel({
+      client: sqlite.client,
+      tableName: 'agenda_notifications_dead',
+      channelName: 'agenda_jobs',
+      pollIntervalMs: 5,
+      retentionMs: 0,
+      reconnect: { enabled: true, maxAttempts: 2, initialDelayMs: 5, maxDelayMs: 5 },
+    });
+    const errors: Error[] = [];
+    dead.on('error', (e) => errors.push(e));
+    await dead.connect();
+    try {
+      await sqlite.client.execute('DROP TABLE agenda_notifications_dead');
+      await waitFor(() => dead.state === 'error');
+      expect(errors.length).toBeLessThan(20);
+    } finally {
+      await dead.disconnect();
+    }
+  });
+
   it('keeps the cursor when setClient is called with the same client', async () => {
     const received: string[] = [];
     channel.subscribe((n) => {

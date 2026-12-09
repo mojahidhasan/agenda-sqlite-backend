@@ -118,6 +118,11 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
       if (!this.cursorInitialized) {
         this.cursor = await this.currentMaxId();
         this.cursorInitialized = true;
+      } else {
+        // Probe the table before declaring 'connected': the base class resets the
+        // reconnect budget on that state, so a dead database must fail here or the
+        // reconnect loop never reaches maxAttempts and retries forever.
+        await this.client.execute(`SELECT id FROM ${this.table} LIMIT 1`);
       }
       if (!this.pollingWarningShown) {
         this.pollingWarningShown = true;

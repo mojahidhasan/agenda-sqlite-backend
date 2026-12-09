@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS ${table} (
 export function getCreateIndexesSQL(tableName = 'agenda_jobs'): string[] {
   const table = assertTableName(tableName);
   return [
+    `CREATE INDEX IF NOT EXISTS "${tableName}_name_idx" ON ${table}(name)`,
     `CREATE UNIQUE INDEX IF NOT EXISTS "${tableName}_single_job_idx" ON ${table}(name) WHERE type = 'single'`,
     `CREATE INDEX IF NOT EXISTS "${tableName}_find_and_lock_idx" ON ${table}(name,next_run_at,priority DESC,locked_at,disabled) WHERE disabled = 0`,
     `CREATE INDEX IF NOT EXISTS "${tableName}_locked_at_idx" ON ${table}(locked_at) WHERE locked_at IS NOT NULL`,

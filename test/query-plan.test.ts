@@ -53,4 +53,13 @@ describe('SQLiteJobRepository query plans', () => {
     await repository.getQueueSize();
     expect(await planFor('SELECT')).toContain('USING COVERING INDEX agenda_jobs_next_run_at_idx');
   });
+
+  it('uses the name index for name lookups and distinct names', async () => {
+    await repository.queryJobs({ name: 'demo' });
+    expect(await planFor('SELECT')).toContain('USING INDEX agenda_jobs_name_idx');
+    captured.length = 0;
+    await repository.getDistinctJobNames();
+    // SQLite plans DISTINCT name as a covering scan of the name index.
+    expect(await planFor('SELECT')).toMatch(/USING (?:COVERING )?INDEX agenda_jobs_name_idx/);
+  });
 });

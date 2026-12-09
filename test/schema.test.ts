@@ -46,6 +46,7 @@ describe('schema', () => {
   it('creates indexes, migrations, trigger, notifications, logs', () => {
     expect(getCreateIndexesSQL('agenda_jobs').some((sql) => sql.includes("WHERE type = 'single'"))).toBe(true);
     expect(getCreateIndexesSQL('agenda_jobs').some((sql) => sql.includes('find_and_lock_idx'))).toBe(true);
+    expect(getCreateIndexesSQL('agenda_jobs').some((sql) => sql.includes('_name_idx'))).toBe(true);
     expect(getMigrationSQL('agenda_jobs').every((sql) => sql.includes('ADD COLUMN'))).toBe(true);
     expect(getUpdateTimestampTriggerSQL('agenda_jobs')).toContain('updated_at');
     expect(getDropTableSQL('agenda_jobs')).toContain('DROP TABLE IF EXISTS "agenda_jobs"');

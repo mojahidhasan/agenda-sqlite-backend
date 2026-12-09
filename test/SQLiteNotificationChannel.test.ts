@@ -479,6 +479,16 @@ describe('SQLiteNotificationChannel', () => {
     expect(received[0]).toBe('late');
   });
 
+  it('clamps pollIntervalMs so the poll loop can always back off', () => {
+    const read = (ch: SQLiteNotificationChannel): number =>
+      (ch as unknown as { pollIntervalMs: number }).pollIntervalMs;
+    expect(read(new SQLiteNotificationChannel({ tableName: 't', channelName: 'c', pollIntervalMs: 0 }))).toBe(1);
+    expect(read(new SQLiteNotificationChannel({ tableName: 't', channelName: 'c', pollIntervalMs: Number.NaN }))).toBe(
+      250
+    );
+    expect(read(new SQLiteNotificationChannel({ tableName: 't', channelName: 'c', pollIntervalMs: 10 }))).toBe(10);
+  });
+
   it('reaches error state after max reconnect attempts against a dead table', async () => {
     const dead = new SQLiteNotificationChannel({
       client: sqlite.client,

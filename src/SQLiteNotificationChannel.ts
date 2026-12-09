@@ -83,7 +83,9 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
     this.tableName = config.tableName ?? 'agenda_notifications';
     this.table = assertTableName(this.tableName);
     this.ensureSchema = config.ensureSchema ?? true;
-    this.pollIntervalMs = config.pollIntervalMs ?? 250;
+    this.pollIntervalMs = Number.isFinite(config.pollIntervalMs)
+      ? Math.max(1, Math.trunc(config.pollIntervalMs!))
+      : 250;
     this.pollBatchSize = Number.isFinite(config.pollBatchSize)
       ? Math.max(1, Math.trunc(config.pollBatchSize!))
       : DEFAULT_POLL_BATCH_SIZE;

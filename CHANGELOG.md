@@ -6,6 +6,10 @@
 
 - `SQLiteBackend` no longer enables the built-in `SQLiteNotificationChannel` by default. Set `disableNotifications: false` (or pass `notificationChannel`) to keep cross-process notifications; single-process use falls back to Agenda's own polling.
 
+### Changed
+
+- `SQLiteBackend` now rejects passing `client` together with `url` or `authToken` instead of silently ignoring them.
+
 ## [0.1.2] - 2026-12-07
 
 ### Changed

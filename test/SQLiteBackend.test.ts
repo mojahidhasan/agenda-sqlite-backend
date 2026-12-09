@@ -81,6 +81,11 @@ describe('SQLiteBackend', () => {
     await backend.disconnect();
   });
 
+  it('rejects client combined with url or authToken', () => {
+    expect(() => new SQLiteBackend({ client: sqlite.client, url: 'file:./x.db' })).toThrow(/not both/);
+    expect(() => new SQLiteBackend({ client: sqlite.client, authToken: 'secret' })).toThrow(/not both/);
+  });
+
   it('rejects auth tokens over plaintext URLs', () => {
     expect(() => new SQLiteBackend({ url: 'http://example.com', authToken: 'secret' })).toThrow(/secure/);
     expect(() => new SQLiteBackend({ url: 'ws://example.com', authToken: 'secret' })).toThrow(/secure/);

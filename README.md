@@ -108,6 +108,8 @@ const backend = new SQLiteBackend({ client });
 
 `SQLiteBackendConfig` extends `@libsql/client` `Config`, omitting `url` and `authToken` in favor of optional `url`/`authToken`.
 
+Pass either `client` or `url`/`authToken`, not both: the constructor throws when `client` is combined with either.
+
 | Option                          | Default                                  | Purpose                                                                                                                                              |
 | ------------------------------- | ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `client`                        | —                                        | Existing `@libsql/client`. `ownsConnection=false`.                                                                                                   |

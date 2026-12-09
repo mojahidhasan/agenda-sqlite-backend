@@ -53,6 +53,9 @@ export class SQLiteBackend implements AgendaBackend {
     const schema = ensureSchema ?? true;
 
     if (client) {
+      if (url !== undefined || authToken !== undefined) {
+        throw new Error('Pass either client or url/authToken, not both');
+      }
       this.client = client;
       this.ownsConnection = false;
     } else {

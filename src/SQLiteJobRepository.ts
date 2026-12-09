@@ -631,7 +631,15 @@ export class SQLiteJobRepository implements JobRepository {
     );
 
     if (result.rows.length === 0) return undefined;
-    return this.rowToJob(result.rows[0] as unknown as SQLiteJobRow);
+    try {
+      return this.rowToJob(result.rows[0] as unknown as SQLiteJobRow);
+    } catch (error) {
+      await exec(this.client, `UPDATE ${this.table} SET locked_at = NULL, updated_at = ? WHERE id = ?`, [
+        Date.now(),
+        String(result.rows[0].id),
+      ]);
+      throw error;
+    }
   }
 
   async getNextJobToRun(
@@ -675,7 +683,15 @@ export class SQLiteJobRepository implements JobRepository {
     );
 
     if (result.rows.length === 0) return undefined;
-    return this.rowToJob(result.rows[0] as unknown as SQLiteJobRow);
+    try {
+      return this.rowToJob(result.rows[0] as unknown as SQLiteJobRow);
+    } catch (error) {
+      await exec(this.client, `UPDATE ${this.table} SET locked_at = NULL, updated_at = ? WHERE id = ?`, [
+        Date.now(),
+        String(result.rows[0].id),
+      ]);
+      throw error;
+    }
   }
 
   async saveJob<DATA = unknown>(

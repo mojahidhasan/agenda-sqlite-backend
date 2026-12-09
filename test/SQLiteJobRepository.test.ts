@@ -462,6 +462,25 @@ describe('SQLiteJobRepository', () => {
     expect(await repository.getNextJobToRun('future', new Date(), new Date(), undefined, undefined)).toBeUndefined();
   });
 
+  it('releases the lock when a claimed row has corrupt JSON', async () => {
+    const saved = await repository.saveJob(
+      makeJob({ name: 'corrupt-claim', nextRunAt: new Date(Date.now() - 1000) }),
+      undefined
+    );
+    await sqlite.client.execute({
+      sql: 'UPDATE agenda_jobs SET data = ? WHERE id = ?',
+      args: ['{broken', saved._id!.toString()],
+    });
+    await expect(
+      repository.getNextJobToRun('corrupt-claim', new Date(), new Date(0), undefined, undefined)
+    ).rejects.toThrow(/invalid stored JSON/i);
+    const row = await sqlite.client.execute({
+      sql: 'SELECT locked_at FROM agenda_jobs WHERE id = ?',
+      args: [saved._id!.toString()],
+    });
+    expect(row.rows[0].locked_at).toBeNull();
+  });
+
   it('type single upserts by name', async () => {
     const first = await repository.saveJob(makeJob({ type: 'single', name: 'single', data: { n: 1 } }), undefined);
     const second = await repository.saveJob(makeJob({ type: 'single', name: 'single', data: { n: 2 } }), undefined);

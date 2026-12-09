@@ -10,6 +10,7 @@ const DEFAULT_RETENTION_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_CLEANUP_INTERVAL_MS = 60_000;
 const MAX_ERROR_LENGTH = 2000;
 const MAX_HANDLER_ATTEMPTS = 3;
+const MAX_POLL_BACKOFF_MS = 5000;
 const STATE_TYPES = new Set<JobStateNotification['type']>([
   'start',
   'progress',
@@ -178,23 +179,34 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
 
   private startPolling(): void {
     this.stopPolling();
-    this.timer = setInterval(() => {
-      this.poll().catch((error: unknown) => {
+    let delay = this.pollIntervalMs;
+    const tick = async () => {
+      let fetched = 0;
+      try {
+        fetched = await this.poll();
+      } catch (error) {
         this.emit('error', error instanceof Error ? error : new Error(String(error)));
         if (this._state === 'connected') this.scheduleReconnect();
-      });
-    }, this.pollIntervalMs);
+      }
+      delay = fetched > 0 ? this.pollIntervalMs : Math.min(delay * 2, MAX_POLL_BACKOFF_MS);
+      if (this._state === 'connected') {
+        this.timer = setTimeout(tick, delay);
+        this.timer.unref?.();
+      }
+    };
+    this.timer = setTimeout(tick, delay);
+    this.timer.unref?.();
   }
 
   private stopPolling(): void {
     if (this.timer) {
-      clearInterval(this.timer);
+      clearTimeout(this.timer);
       this.timer = undefined;
     }
   }
 
-  private async poll(): Promise<void> {
-    if (!this.client || this._state !== 'connected' || this.polling) return;
+  private async poll(): Promise<number> {
+    if (!this.client || this._state !== 'connected' || this.polling) return 0;
     this.polling = true;
 
     try {
@@ -260,6 +272,7 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
       } catch (error) {
         this.emit('error', error instanceof Error ? error : new Error(String(error)));
       }
+      return result.rows.length;
     } finally {
       this.polling = false;
     }

@@ -457,4 +457,19 @@ describe('SQLiteNotificationChannel', () => {
       await batchChannel.disconnect();
     }
   });
+
+  it('delivers promptly after an idle period', async () => {
+    const received: string[] = [];
+    channel.subscribe((n) => received.push(n.jobName));
+    await new Promise((r) => setTimeout(r, 120));
+    await channel.publish({
+      jobId: toJobId('late'),
+      jobName: 'late',
+      nextRunAt: null,
+      priority: 0,
+      timestamp: new Date(),
+    });
+    await waitFor(() => received.length === 1);
+    expect(received[0]).toBe('late');
+  });
 });

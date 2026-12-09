@@ -115,9 +115,18 @@ export class SQLiteJobLogger implements JobLogger {
       args: [...params, limit, offset],
     });
 
+    let total = num(entriesResult.rows[0]?.total) ?? 0;
+    if (entriesResult.rows.length === 0) {
+      // COUNT(*) OVER () only exists on returned rows; a page past the end has none.
+      const countResult = await this.client.execute({
+        sql: `SELECT COUNT(*) as total FROM ${this.table} ${where}`,
+        args: params,
+      });
+      total = num(countResult.rows[0]?.total) ?? 0;
+    }
     return {
       entries: entriesResult.rows.map((row) => this.rowToEntry(row as unknown as SQLiteLogRow)),
-      total: num(entriesResult.rows[0]?.total) ?? 0,
+      total,
     };
   }
 

@@ -301,9 +301,15 @@ export class SQLiteJobRepository implements JobRepository {
         [...params, limit, skip]
       );
       const now = new Date();
+      let total = num(page.rows[0]?.total) ?? 0;
+      if (page.rows.length === 0) {
+        // COUNT(*) OVER () only exists on returned rows; a page past the end has none.
+        const count = await exec(this.client, `SELECT COUNT(*) AS total FROM ${this.table} ${where}`, params);
+        total = num(count.rows[0]?.total) ?? 0;
+      }
       return {
         jobs: page.rows.map((row) => this.withState(this.rowToJob(row as unknown as SQLiteJobRow), now)),
-        total: num(page.rows[0]?.total) ?? 0,
+        total,
       };
     }
 

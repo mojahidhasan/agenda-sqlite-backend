@@ -554,4 +554,11 @@ describe('SQLiteJobRepository', () => {
     expect(locked).toBeDefined();
     expect(locked!.lockedAt).toBeInstanceOf(Date);
   });
+
+  it('reports real total when skip is past the end', async () => {
+    await repository.saveJob(makeJob({ name: 'paged' }), undefined);
+    const result = await repository.queryJobs({ name: 'paged', skip: 100, limit: 10 });
+    expect(result.jobs).toEqual([]);
+    expect(result.total).toBe(1);
+  });
 });

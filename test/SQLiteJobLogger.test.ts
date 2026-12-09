@@ -270,4 +270,17 @@ describe('SQLiteJobLogger', () => {
     const oversized = await logger.getLogs({ limit: 100000 });
     expect(oversized.entries).toHaveLength(1);
   });
+
+  it('reports real total when offset is past the end', async () => {
+    await logger.log({
+      timestamp: new Date(),
+      level: 'info',
+      event: 'start',
+      jobName: 'a',
+      message: 'm',
+    });
+    const result = await logger.getLogs({ limit: 10, offset: 100 });
+    expect(result.entries).toEqual([]);
+    expect(result.total).toBe(1);
+  });
 });

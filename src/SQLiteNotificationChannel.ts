@@ -9,6 +9,7 @@ const DEFAULT_POLL_BATCH_SIZE = 500;
 const DEFAULT_RETENTION_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_CLEANUP_INTERVAL_MS = 60_000;
 const MAX_ERROR_LENGTH = 2000;
+const MAX_HANDLER_ATTEMPTS = 3;
 const STATE_TYPES = new Set<JobStateNotification['type']>([
   'start',
   'progress',
@@ -82,6 +83,8 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
   private initialized = false;
   private polling = false;
   private lastCleanupAt = 0;
+  private failedRowId = -1;
+  private failedAttempts = 0;
 
   constructor(config: SQLiteNotificationChannelConfig = {}) {
     super(config);
@@ -231,7 +234,24 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
         } finally {
           this.off('error', countHandlerError);
         }
-        if (handlerErrors > 0) break;
+        if (handlerErrors > 0) {
+          const rowId = num(row.id);
+          if (rowId === this.failedRowId) {
+            this.failedAttempts += 1;
+          } else {
+            this.failedRowId = rowId;
+            this.failedAttempts = 1;
+          }
+          if (this.failedAttempts >= MAX_HANDLER_ATTEMPTS) {
+            this.cursor = rowId;
+            this.failedRowId = -1;
+            this.failedAttempts = 0;
+            continue;
+          }
+          break;
+        }
+        this.failedRowId = -1;
+        this.failedAttempts = 0;
         this.cursor = num(row.id);
       }
 

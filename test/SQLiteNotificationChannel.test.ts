@@ -368,4 +368,31 @@ describe('SQLiteNotificationChannel', () => {
       await other.disconnect();
     }
   });
+
+  it('drops a notification after repeated handler failures and moves on', async () => {
+    const received: string[] = [];
+    const errors: Error[] = [];
+    channel.on('error', (e) => errors.push(e));
+    channel.subscribe(async (n) => {
+      if (n.jobName === 'bad') throw new Error('always fails');
+      received.push(n.jobName);
+    });
+    await channel.publish({
+      jobId: toJobId('bad'),
+      jobName: 'bad',
+      nextRunAt: null,
+      priority: 0,
+      timestamp: new Date(),
+    });
+    await channel.publish({
+      jobId: toJobId('good'),
+      jobName: 'good',
+      nextRunAt: null,
+      priority: 0,
+      timestamp: new Date(),
+    });
+    await waitFor(() => received.length === 1);
+    expect(received[0]).toBe('good');
+    expect(errors.length).toBeLessThanOrEqual(3);
+  });
 });

@@ -481,6 +481,56 @@ describe('SQLiteJobRepository', () => {
     expect(row.rows[0].locked_at).toBeNull();
   });
 
+  it('releases the lock when lockJob claims a row with corrupt JSON', async () => {
+    const saved = await repository.saveJob(
+      makeJob({ name: 'corrupt-lock', nextRunAt: new Date(Date.now() - 1000) }),
+      undefined
+    );
+    await sqlite.client.execute({
+      sql: 'UPDATE agenda_jobs SET data = ? WHERE id = ?',
+      args: ['{broken', saved._id!.toString()],
+    });
+    await expect(repository.lockJob(saved, undefined)).rejects.toThrow(/invalid stored JSON/i);
+    const row = await sqlite.client.execute({
+      sql: 'SELECT locked_at FROM agenda_jobs WHERE id = ?',
+      args: [saved._id!.toString()],
+    });
+    expect(row.rows[0].locked_at).toBeNull();
+  });
+
+  it('keeps the conversion error when the lock cleanup fails', async () => {
+    const base = sqlite.client;
+    const wrapped = {
+      protocol: base.protocol,
+      execute: async (statement: { sql: string } | string) => {
+        const sql = typeof statement === 'string' ? statement : statement.sql;
+        if (sql.includes('SET locked_at = NULL')) throw new Error('cleanup failed');
+        return base.execute(statement as never);
+      },
+    } as unknown as Client;
+    const repo = new SQLiteJobRepository({ client: wrapped, tableName: 'agenda_jobs', ensureSchema: false });
+
+    const next = await repository.saveJob(
+      makeJob({ name: 'mask-next', nextRunAt: new Date(Date.now() - 1000) }),
+      undefined
+    );
+    const lock = await repository.saveJob(
+      makeJob({ name: 'mask-lock', nextRunAt: new Date(Date.now() - 1000) }),
+      undefined
+    );
+    for (const saved of [next, lock]) {
+      await sqlite.client.execute({
+        sql: 'UPDATE agenda_jobs SET data = ? WHERE id = ?',
+        args: ['{broken', saved._id!.toString()],
+      });
+    }
+
+    await expect(repo.getNextJobToRun('mask-next', new Date(), new Date(0), undefined, undefined)).rejects.toThrow(
+      /invalid stored JSON/i
+    );
+    await expect(repo.lockJob(lock, undefined)).rejects.toThrow(/invalid stored JSON/i);
+  });
+
   it('type single upserts by name', async () => {
     const first = await repository.saveJob(makeJob({ type: 'single', name: 'single', data: { n: 1 } }), undefined);
     const second = await repository.saveJob(makeJob({ type: 'single', name: 'single', data: { n: 2 } }), undefined);

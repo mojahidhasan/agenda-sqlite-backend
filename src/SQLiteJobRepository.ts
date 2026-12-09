@@ -598,6 +598,17 @@ export class SQLiteJobRepository implements JobRepository {
     }
   }
 
+  private async releaseClaim(id: string): Promise<void> {
+    try {
+      await exec(this.client, `UPDATE ${this.table} SET locked_at = NULL, updated_at = ? WHERE id = ?`, [
+        Date.now(),
+        id,
+      ]);
+    } catch {
+      // A failed cleanup must not mask the conversion error that caused it.
+    }
+  }
+
   async lockJob(job: JobParameters, options: JobRepositoryOptions | undefined): Promise<JobParameters | undefined> {
     if (!job._id) return undefined;
 
@@ -634,10 +645,7 @@ export class SQLiteJobRepository implements JobRepository {
     try {
       return this.rowToJob(result.rows[0] as unknown as SQLiteJobRow);
     } catch (error) {
-      await exec(this.client, `UPDATE ${this.table} SET locked_at = NULL, updated_at = ? WHERE id = ?`, [
-        Date.now(),
-        String(result.rows[0].id),
-      ]);
+      await this.releaseClaim(String(result.rows[0].id));
       throw error;
     }
   }
@@ -686,10 +694,7 @@ export class SQLiteJobRepository implements JobRepository {
     try {
       return this.rowToJob(result.rows[0] as unknown as SQLiteJobRow);
     } catch (error) {
-      await exec(this.client, `UPDATE ${this.table} SET locked_at = NULL, updated_at = ? WHERE id = ?`, [
-        Date.now(),
-        String(result.rows[0].id),
-      ]);
+      await this.releaseClaim(String(result.rows[0].id));
       throw error;
     }
   }

@@ -217,6 +217,31 @@ describe('SQLiteJobRepository', () => {
     expect(overview.find((item) => item.name === 'b')!.completed).toBe(1);
   });
 
+  it('getJobsOverview counts every state', async () => {
+    const past = new Date(Date.now() - 60_000);
+    const earlier = new Date(Date.now() - 120_000);
+    await repository.saveJob(makeJob({ name: 'ov', lockedAt: past }), undefined);
+    await repository.saveJob(makeJob({ name: 'ov', failedAt: past, lastFinishedAt: earlier }), undefined);
+    await repository.saveJob(makeJob({ name: 'ov', repeatInterval: '5 minutes' }), undefined);
+    await repository.saveJob(makeJob({ name: 'ov', nextRunAt: new Date(Date.now() + 60_000) }), undefined);
+    await repository.saveJob(makeJob({ name: 'ov', nextRunAt: past }), undefined);
+    await repository.saveJob(makeJob({ name: 'ov', nextRunAt: null, lastFinishedAt: past }), undefined);
+    await repository.saveJob(makeJob({ name: 'ov', disabled: true }), undefined);
+
+    const overview = await repository.getJobsOverview();
+    expect(overview.find((item) => item.name === 'ov')).toEqual({
+      name: 'ov',
+      total: 7,
+      running: 1,
+      scheduled: 1,
+      queued: 1,
+      completed: 1,
+      failed: 1,
+      repeating: 1,
+      paused: 1,
+    });
+  });
+
   it('saveJobState, unlockJob, unlockJobs', async () => {
     const saved = await repository.saveJob(makeJob({ nextRunAt: new Date(Date.now() - 1000) }), undefined);
     await repository.lockJob(saved, { lastModifiedBy: 'worker' });

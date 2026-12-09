@@ -385,55 +385,47 @@ export class SQLiteJobRepository implements JobRepository {
     return `next_run_at ${nextRunAt} NULLS LAST, priority ${priority}`;
   }
 
-  private emptyOverview(name: string): JobsOverview {
-    return {
-      name,
-      total: 0,
-      running: 0,
-      scheduled: 0,
-      queued: 0,
-      completed: 0,
-      failed: 0,
-      repeating: 0,
-      paused: 0,
-    };
+  // Mirrors Agenda's computeJobState plus the disabled -> 'paused' override in
+  // withState(). Exactly one '?' placeholder (now): after the 'scheduled'
+  // branch, any remaining non-null next_run_at is <= now, hence 'queued'.
+  private stateCaseSql(): string {
+    return `CASE WHEN disabled = 1 THEN 'paused'
+      WHEN locked_at IS NOT NULL THEN 'running'
+      WHEN failed_at IS NOT NULL AND (last_finished_at IS NULL OR failed_at >= last_finished_at) THEN 'failed'
+      WHEN repeat_interval IS NOT NULL THEN 'repeating'
+      WHEN next_run_at IS NOT NULL AND next_run_at > ? THEN 'scheduled'
+      WHEN next_run_at IS NOT NULL THEN 'queued'
+      ELSE 'completed' END`;
   }
 
   async getJobsOverview(): Promise<JobsOverview[]> {
-    const now = new Date();
-    const overviews = new Map<string, JobsOverview>();
-    let offset = 0;
+    const result = await exec(
+      this.client,
+      `SELECT name,
+        COUNT(*) AS total,
+        SUM(CASE WHEN _state = 'paused' THEN 1 ELSE 0 END) AS paused,
+        SUM(CASE WHEN _state = 'running' THEN 1 ELSE 0 END) AS running,
+        SUM(CASE WHEN _state = 'scheduled' THEN 1 ELSE 0 END) AS scheduled,
+        SUM(CASE WHEN _state = 'queued' THEN 1 ELSE 0 END) AS queued,
+        SUM(CASE WHEN _state = 'completed' THEN 1 ELSE 0 END) AS completed,
+        SUM(CASE WHEN _state = 'failed' THEN 1 ELSE 0 END) AS failed,
+        SUM(CASE WHEN _state = 'repeating' THEN 1 ELSE 0 END) AS repeating
+       FROM (SELECT name, ${this.stateCaseSql()} AS _state FROM ${this.table})
+       GROUP BY name ORDER BY name ASC`,
+      [Date.now()]
+    );
 
-    for (;;) {
-      const result = await exec(this.client, `SELECT * FROM ${this.table} ORDER BY name ASC, id ASC LIMIT ? OFFSET ?`, [
-        QUERY_PAGE_SIZE,
-        offset,
-      ]);
-
-      if (result.rows.length === 0) break;
-
-      for (const row of result.rows) {
-        const job = this.rowToJob(row as unknown as SQLiteJobRow);
-        let overview = overviews.get(job.name);
-        if (!overview) {
-          overview = this.emptyOverview(job.name);
-          overviews.set(job.name, overview);
-        }
-
-        overview.total++;
-        if (job.disabled) {
-          overview.paused++;
-        } else {
-          const jobState = computeJobState(job, now);
-          if (jobState !== 'paused') overview[jobState]++;
-        }
-      }
-
-      offset += result.rows.length;
-      if (result.rows.length < QUERY_PAGE_SIZE) break;
-    }
-
-    return Array.from(overviews.values());
+    return result.rows.map((row) => ({
+      name: String(row.name),
+      total: num(row.total) ?? 0,
+      running: num(row.running) ?? 0,
+      scheduled: num(row.scheduled) ?? 0,
+      queued: num(row.queued) ?? 0,
+      completed: num(row.completed) ?? 0,
+      failed: num(row.failed) ?? 0,
+      repeating: num(row.repeating) ?? 0,
+      paused: num(row.paused) ?? 0,
+    }));
   }
 
   async getDistinctJobNames(): Promise<string[]> {

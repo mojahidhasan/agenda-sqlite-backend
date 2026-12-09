@@ -10,6 +10,11 @@
 
 - `SQLiteBackend` now rejects passing `client` together with `url` or `authToken` instead of silently ignoring them.
 - Removed unused public type exports `JsonValue` and `SQLiteExecutor`.
+- Added a plain index on the `name` column of the jobs table for name lookups and distinct-name queries.
+
+### Fixed
+
+- Audit fixes across the backend: unique lookups and `lockJob` match `NULL`; `fork` survives `type:'single'` and `unique` re-saves; reading a job or log row with corrupt stored JSON throws instead of returning `null`; redaction covers more secret shapes and key casings and caps its output; notification polling no longer throws on unlistened error events, retries are bounded, and reconnect gives up against a dead database; query limits are aligned so a past-end page reports the real total; partial saves keep `Date` values and skip days; and `unique` data values accept `Date` as ISO text while rejecting objects and arrays.
 
 ## [0.1.2] - 2026-12-07
 

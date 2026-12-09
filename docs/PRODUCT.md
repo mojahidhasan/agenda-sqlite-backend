@@ -44,16 +44,18 @@ The end user of the embedding application is _not_ a persona here: this library 
 
 ## Current defaults (maintainers: this snapshot ages)
 
-| Setting                                | Default today                                                            |
-| -------------------------------------- | ------------------------------------------------------------------------ |
-| Built-in notification channel          | **Disabled** (`disableNotifications` unset; enable with `false`)         |
-| Notification poll interval / batch     | 250 ms base, backing off to 5 s when idle / 500 rows                     |
-| Notification retention                 | Delivered rows older than 24 h deleted in batches, at most once a minute |
-| `ensureSchema`                         | `true`                                                                   |
-| `maxQueryLimit` (`queryJobs` page cap) | 1000                                                                     |
-| `redactSecrets`                        | `true`                                                                   |
-| `logRetentionMs`                       | `0` (disabled)                                                           |
-| Table names                            | `agenda_jobs`, `agenda_logs`, `agenda_notifications`                     |
+| Setting                                | Default today                                                                        |
+| -------------------------------------- | ------------------------------------------------------------------------------------ |
+| Built-in notification channel          | **Disabled** (`disableNotifications` unset; enable with `false`)                     |
+| Notification poll interval / batch     | 250 ms base, backing off to 5 s when idle / 500 rows                                 |
+| Notification retention                 | Delivered rows older than 24 h deleted in batches, at most once a minute             |
+| `ensureSchema`                         | `true`                                                                               |
+| `maxQueryLimit` (`queryJobs` page cap) | 1000                                                                                 |
+| `redactSecrets`                        | `true`                                                                               |
+| `logRetentionMs`                       | `0` (disabled)                                                                       |
+| Table names                            | `agenda_jobs`, `agenda_logs`, `agenda_notifications`                                 |
+| Name lookups                           | Plain index on `name`; `type:'single'` also has a unique partial index               |
+| `sort.data` ordering                   | Follows `json_extract` types: numbers numeric; strings and object/array data as text |
 
 ## What "working" means for this product
 

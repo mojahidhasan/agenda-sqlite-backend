@@ -260,7 +260,7 @@ const backend = new SQLiteBackend({
 });
 ```
 
-`notificationRetentionMs: 0` disables cleanup. See [Security](#security) before changing the retention window.
+`notificationRetentionMs: 0` disables cleanup. Cleanup runs in every connected process: the first process usually does all the deleting, and the rest repeat an empty bounded delete. See [Security](#security) before changing the retention window.
 
 ### What enabling notifications costs (especially on Turso)
 
@@ -439,7 +439,7 @@ await channel.disconnect();
 
 ## Inspect the database
 
-Dates are integer Unix epoch ms. `data` is JSON text. Keep a client you own so you can query the tables directly.
+Dates are integer Unix epoch ms. `data` is JSON text. `sort.data` follows `json_extract` types: numbers sort numerically, while strings and object/array data sort as text (so `10` sorts before `2` for those). Keep a client you own so you can query the tables directly.
 
 ```ts
 import { createClient } from '@libsql/client';

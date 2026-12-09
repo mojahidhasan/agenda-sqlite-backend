@@ -203,6 +203,8 @@ export class SQLiteJobRepository implements JobRepository {
     }
   }
 
+  // On an up-to-date table all three ALTERs fail with "duplicate column" on
+  // every connect, costing three round-trips on remote databases.
   private async applyMigrations(): Promise<void> {
     for (const sql of getMigrationSQL(this.tableName)) {
       try {

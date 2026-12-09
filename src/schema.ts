@@ -69,7 +69,7 @@ export function getUpdateTimestampTriggerSQL(tableName = 'agenda_jobs'): string 
 DROP TRIGGER IF EXISTS "${tableName}_updated_at_trigger";
 CREATE TRIGGER "${tableName}_updated_at_trigger" AFTER UPDATE ON ${table}
 BEGIN
-  UPDATE ${table} SET updated_at = MAX(OLD.updated_at, CAST(strftime('%s','now') AS INTEGER) * 1000 + CAST(substr(strftime('%f','now'), 4, 3) AS INTEGER)) WHERE id = OLD.id;
+  UPDATE ${table} SET updated_at = MAX(OLD.updated_at, CAST(strftime('%s','now') AS INTEGER) * 1000 + CAST(substr(strftime('%f','now'), 4, 3) AS INTEGER)) WHERE id = OLD.id AND updated_at < MAX(OLD.updated_at, CAST(strftime('%s','now') AS INTEGER) * 1000 + CAST(substr(strftime('%f','now'), 4, 3) AS INTEGER));
 END;`;
 }
 

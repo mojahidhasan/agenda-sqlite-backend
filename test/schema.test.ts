@@ -63,6 +63,24 @@ describe('schema', () => {
     expect(getCreateLogsIndexesSQL('agenda_logs').length).toBeGreaterThan(0);
   });
 
+  it('does not recurse when recursive_triggers is on', async () => {
+    const { mockSQLite } = await import('../src/testing.js');
+    const sqlite = await mockSQLite();
+    try {
+      const client = sqlite.client;
+      await client.execute(getCreateTableSQL('recursive_jobs'));
+      await client.executeMultiple(getUpdateTimestampTriggerSQL('recursive_jobs'));
+      await client.execute('PRAGMA recursive_triggers = ON');
+      await client.execute({
+        sql: 'INSERT INTO recursive_jobs (id,name,priority,type,data,disabled,fork,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)',
+        args: ['r1', 'n', 0, 'normal', '{}', 0, 0, 1, 1],
+      });
+      await expect(client.execute("UPDATE recursive_jobs SET priority = 1 WHERE id = 'r1'")).resolves.toBeDefined();
+    } finally {
+      await sqlite.disconnect();
+    }
+  });
+
   it('rejects unsafe table names', () => {
     expect(() => getCreateTableSQL('agenda_jobs; DROP TABLE agenda_jobs')).toThrow();
   });

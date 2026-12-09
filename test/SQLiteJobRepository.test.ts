@@ -576,4 +576,13 @@ describe('SQLiteJobRepository', () => {
     expect(result.jobs).toEqual([]);
     expect(result.total).toBe(1);
   });
+
+  it('throws on corrupt stored job data', async () => {
+    const saved = await repository.saveJob(makeJob({ name: 'corrupt' }), undefined);
+    await sqlite.client.execute({
+      sql: 'UPDATE agenda_jobs SET data = ? WHERE id = ?',
+      args: ['{broken', saved._id!.toString()],
+    });
+    await expect(repository.getJobById(saved._id!.toString())).rejects.toThrow(/invalid stored JSON/i);
+  });
 });

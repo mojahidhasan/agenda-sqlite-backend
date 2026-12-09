@@ -283,4 +283,13 @@ describe('SQLiteJobLogger', () => {
     expect(result.entries).toEqual([]);
     expect(result.total).toBe(1);
   });
+
+  it('throws on corrupt stored meta', async () => {
+    await logger.log({ timestamp: new Date(), level: 'info', event: 'start', jobName: 'a', message: 'seed' });
+    await sqlite.client.execute({
+      sql: 'INSERT INTO agenda_logs (id,timestamp,level,event,job_name,message,meta) VALUES (?,?,?,?,?,?,?)',
+      args: ['x1', Date.now(), 'info', 'start', 'a', 'm', '{broken'],
+    });
+    await expect(logger.getLogs()).rejects.toThrow(/invalid stored JSON/i);
+  });
 });

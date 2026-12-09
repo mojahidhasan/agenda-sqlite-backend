@@ -18,11 +18,14 @@ function num(value: unknown): number | null {
   return null;
 }
 
-function parseJson(value: string | null): unknown {
+function parseJson(value: string | null, context?: string): unknown {
   if (value === null) return undefined;
   try {
     return JSON.parse(value);
-  } catch {
+  } catch (error) {
+    if (context) {
+      throw new Error(`Invalid stored JSON in ${context}: ${error instanceof Error ? error.message : String(error)}`);
+    }
     return undefined;
   }
 }
@@ -196,7 +199,7 @@ export class SQLiteJobLogger implements JobLogger {
       retryDelay: num(row.retry_delay) ?? undefined,
       retryAttempt: num(row.retry_attempt) ?? undefined,
       agendaName: row.agenda_name ?? undefined,
-      meta: parseJson(row.meta) as Record<string, unknown> | undefined,
+      meta: parseJson(row.meta, `meta of log ${row.id}`) as Record<string, unknown> | undefined,
     };
   }
 }

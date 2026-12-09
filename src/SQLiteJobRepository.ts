@@ -92,11 +92,14 @@ function jsonContains(target: unknown, filter: unknown): boolean {
   );
 }
 
-function parseJson(value: string | null): unknown {
+function parseJson(value: string | null, context?: string): unknown {
   if (value === null) return null;
   try {
     return JSON.parse(value);
-  } catch {
+  } catch (error) {
+    if (context) {
+      throw new Error(`Invalid stored JSON in ${context}: ${error instanceof Error ? error.message : String(error)}`);
+    }
     return null;
   }
 }
@@ -225,7 +228,7 @@ export class SQLiteJobRepository implements JobRepository {
       repeatTimezone: row.repeat_timezone ?? undefined,
       lastRunAt: toDate(num(row.last_run_at)),
       repeatInterval,
-      data: parseJson(row.data) as DATA,
+      data: parseJson(row.data, `data of job ${row.id}`) as DATA,
       repeatAt: row.repeat_at ?? undefined,
       disabled: bool(row.disabled),
       progress: num(row.progress) ?? undefined,
@@ -234,7 +237,10 @@ export class SQLiteJobRepository implements JobRepository {
       debounceStartedAt: toDate(num(row.debounce_started_at)),
       startDate: toDate(num(row.start_date)),
       endDate: toDate(num(row.end_date)),
-      skipDays: row.skip_days === null ? undefined : ((parseJson(row.skip_days) as number[] | null) ?? undefined),
+      skipDays:
+        row.skip_days === null
+          ? undefined
+          : ((parseJson(row.skip_days, `skip_days of job ${row.id}`) as number[] | null) ?? undefined),
     };
   }
 

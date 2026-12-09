@@ -271,10 +271,17 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
     if (now - this.lastCleanupAt < this.cleanupIntervalMs) return;
     this.lastCleanupAt = now;
 
-    await this.client.execute({
-      sql: `DELETE FROM ${this.table} WHERE channel = ? AND id <= ? AND created_at < ?`,
-      args: [this.config.channelName, this.cursor, now - this.retentionMs],
-    });
+    for (;;) {
+      const result = await this.client.execute({
+        sql: `DELETE FROM ${this.table} WHERE id IN (
+          SELECT id FROM ${this.table}
+          WHERE channel = ? AND id <= ? AND created_at < ?
+          ORDER BY id LIMIT ?
+        )`,
+        args: [this.config.channelName, this.cursor, now - this.retentionMs, this.pollBatchSize],
+      });
+      if (result.rowsAffected < this.pollBatchSize) break;
+    }
   }
 
   private serializeNotification(notification: JobNotification): string {

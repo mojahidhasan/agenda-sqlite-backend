@@ -395,4 +395,66 @@ describe('SQLiteNotificationChannel', () => {
     expect(received[0]).toBe('good');
     expect(errors.length).toBeLessThanOrEqual(3);
   });
+
+  it('deletes expired notifications in batches', async () => {
+    const base = sqlite.client;
+    const seedChannel = new SQLiteNotificationChannel({
+      client: base,
+      tableName: 'agenda_notifications_batch',
+      channelName: 'agenda_jobs',
+      pollIntervalMs: 10,
+      pollBatchSize: 10,
+      retentionMs: 0,
+    });
+    await seedChannel.connect();
+    const received: string[] = [];
+    seedChannel.subscribe((n) => received.push(n.jobName));
+    for (let i = 0; i < 25; i++) {
+      await base.execute({
+        sql: 'INSERT INTO agenda_notifications_batch (channel, kind, payload, created_at) VALUES (?, ?, ?, ?)',
+        args: [
+          'agenda_jobs',
+          'job',
+          JSON.stringify({
+            jobId: `old-${i}`,
+            jobName: 'old',
+            nextRunAt: null,
+            priority: 0,
+            timestamp: new Date(0).toISOString(),
+          }),
+          Date.now() - 60000,
+        ],
+      });
+    }
+    await waitFor(() => received.length === 25);
+    await seedChannel.disconnect();
+
+    let deleteStatements = 0;
+    const wrapped = {
+      protocol: base.protocol,
+      execute: async (statement: { sql?: string } | string) => {
+        const sql = typeof statement === 'string' ? statement : (statement?.sql ?? '');
+        if (sql.trim().toUpperCase().startsWith('DELETE')) deleteStatements++;
+        return base.execute(statement as never);
+      },
+    } as unknown as typeof base;
+    const batchChannel = new SQLiteNotificationChannel({
+      client: wrapped,
+      tableName: 'agenda_notifications_batch',
+      channelName: 'agenda_jobs',
+      pollIntervalMs: 10,
+      pollBatchSize: 10,
+      retentionMs: 1,
+      cleanupIntervalMs: 60000,
+    });
+    await batchChannel.connect();
+    try {
+      await new Promise((r) => setTimeout(r, 150));
+      const result = await base.execute('SELECT COUNT(*) as count FROM agenda_notifications_batch');
+      expect(Number(result.rows[0]?.count)).toBe(0);
+      expect(deleteStatements).toBeGreaterThan(1);
+    } finally {
+      await batchChannel.disconnect();
+    }
+  });
 });

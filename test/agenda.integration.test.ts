@@ -45,4 +45,34 @@ describe('Agenda integration', () => {
       await agenda.stop();
     }
   }, 15_000);
+
+  it('processes a job with notifications off by default', async () => {
+    const backend = new SQLiteBackend({
+      client: sqlite.client,
+      notificationTableName: 'agenda_notifications_default',
+    });
+    const marker = randomUUID();
+    const jobName = `default-${marker}`;
+    const agenda = new Agenda({ backend, name: 'default-worker', processEvery: 500 });
+    let received: string | undefined;
+
+    agenda.define(jobName, async (job) => {
+      received = job.attrs.data.marker as string;
+    });
+
+    try {
+      expect(backend.notificationChannel).toBeUndefined();
+      await agenda.start();
+      await agenda.now(jobName, { marker });
+
+      const deadline = Date.now() + 10_000;
+      while (received !== marker && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+
+      expect(received).toBe(marker);
+    } finally {
+      await agenda.stop();
+    }
+  }, 15_000);
 });

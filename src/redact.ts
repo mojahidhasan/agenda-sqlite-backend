@@ -13,7 +13,7 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/(\bBearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]'],
   [/(\bauthorization\s*:\s*)(?:(?:basic|digest|token|bearer)\s+)?[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]'],
   [
-    /(\b(?:password|passwd|pwd|secret|token|api[_-]?key|authorization)\b"?\s*[:=]\s*(?:Bearer\s+)?)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+    /((?<![A-Za-z0-9])(?:password|passwd|pwd|secret|token|api[_-]?key|authorization)\b"?\s*[:=]\s*(?:Bearer\s+)?)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
     '$1[REDACTED]',
   ],
   [/(\b[a-z][a-z0-9+.-]*:\/\/[^:\s/@]+:)[^@\s/]+@/gi, '$1[REDACTED]@'],

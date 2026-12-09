@@ -57,6 +57,11 @@ describe('redactMeta', () => {
     });
   });
 
+  it('redacts secrets in compound key names', () => {
+    expect(sanitizeText('DB_PASSWORD=hunter2 db_password=abc')).toBe('DB_PASSWORD=[REDACTED] db_password=[REDACTED]');
+    expect(sanitizeText('mytoken=keep')).toBe('mytoken=keep');
+  });
+
   it('redacts secrets in JSON-shaped text', () => {
     expect(sanitizeText('{"password":"hunter2","apiKey":"xyz"}')).toBe('{"password":[REDACTED],"apiKey":[REDACTED]}');
   });

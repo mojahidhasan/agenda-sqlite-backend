@@ -448,6 +448,21 @@ describe('SQLiteJobRepository', () => {
     expect((await repository.getJobById(saved._id!.toString()))!.disabled).toBe(true);
   });
 
+  it('keeps fork state when a unique job is re-saved', async () => {
+    const unique = { name: 'fork-unique' };
+    const saved = await repository.saveJob(makeJob({ name: 'fork-unique', unique, fork: true }), undefined);
+    await repository.saveJob(makeJob({ name: 'fork-unique', unique }), undefined);
+    expect((await repository.getJobById(saved._id!.toString()))!.fork).toBe(true);
+    await repository.saveJob(makeJob({ name: 'fork-unique', unique, fork: false }), undefined);
+    expect((await repository.getJobById(saved._id!.toString()))!.fork).toBe(false);
+  });
+
+  it('keeps fork state when a single job is re-saved', async () => {
+    const saved = await repository.saveJob(makeJob({ name: 'fork-single', type: 'single', fork: true }), undefined);
+    await repository.saveJob(makeJob({ name: 'fork-single', type: 'single' }), undefined);
+    expect((await repository.getJobById(saved._id!.toString()))!.fork).toBe(true);
+  });
+
   it('stores updated_at with millisecond resolution', async () => {
     const saved = await repository.saveJob(makeJob({ name: 'timestamp' }), undefined);
     const read = async (): Promise<number> => {

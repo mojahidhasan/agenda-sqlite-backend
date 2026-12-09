@@ -799,7 +799,7 @@ export class SQLiteJobRepository implements JobRepository {
          data = excluded.data,
          repeat_at = excluded.repeat_at,
          disabled = COALESCE(?, ${this.table}.disabled),
-         fork = excluded.fork,
+         fork = COALESCE(?, ${this.table}.fork),
          last_modified_by = excluded.last_modified_by,
          start_date = excluded.start_date,
          end_date = excluded.end_date,
@@ -841,6 +841,7 @@ export class SQLiteJobRepository implements JobRepository {
         now,
         now,
         props.disabled === undefined ? null : props.disabled ? 1 : 0,
+        props.fork === undefined ? null : props.fork ? 1 : 0,
       ]
     );
 
@@ -1018,7 +1019,7 @@ export class SQLiteJobRepository implements JobRepository {
       executor,
       `UPDATE ${this.table}
        SET priority = ?, next_run_at = ?, type = ?, repeat_timezone = ?, repeat_interval = ?, data = ?,
-           repeat_at = ?, disabled = COALESCE(?,disabled), fork = ?,
+           repeat_at = ?, disabled = COALESCE(?,disabled), fork = COALESCE(?,fork),
            locked_at = COALESCE(?,locked_at), last_run_at = COALESCE(?,last_run_at),
            last_finished_at = COALESCE(?,last_finished_at), progress = COALESCE(?,progress),
            fail_reason = COALESCE(?,fail_reason), fail_count = COALESCE(?,fail_count), failed_at = COALESCE(?,failed_at),
@@ -1035,7 +1036,7 @@ export class SQLiteJobRepository implements JobRepository {
         JSON.stringify(props.data ?? null),
         props.repeatAt ?? null,
         props.disabled === undefined ? null : props.disabled ? 1 : 0,
-        props.fork ? 1 : 0,
+        props.fork === undefined ? null : props.fork ? 1 : 0,
         toMs(props.lockedAt),
         toMs(props.lastRunAt),
         toMs(props.lastFinishedAt),

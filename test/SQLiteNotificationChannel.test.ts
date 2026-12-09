@@ -479,6 +479,36 @@ describe('SQLiteNotificationChannel', () => {
     expect(received[0]).toBe('late');
   });
 
+  it('keeps the cursor when setClient is called with the same client', async () => {
+    const received: string[] = [];
+    channel.subscribe((n) => {
+      received.push(n.jobName);
+    });
+    await channel.publish({
+      jobId: toJobId('first'),
+      jobName: 'first',
+      nextRunAt: null,
+      priority: 0,
+      timestamp: new Date(),
+    });
+    await waitFor(() => received.length === 1);
+
+    await channel.disconnect();
+    await channel.publish({
+      jobId: toJobId('pending'),
+      jobName: 'pending',
+      nextRunAt: null,
+      priority: 0,
+      timestamp: new Date(),
+    });
+    // SQLiteBackend.connect() calls setClient with the same client on every connect.
+    channel.setClient(sqlite.client);
+    await channel.connect();
+
+    await waitFor(() => received.length === 2);
+    expect(received[1]).toBe('pending');
+  });
+
   it('warns once that notifications poll instead of using native support', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const ch = new SQLiteNotificationChannel({

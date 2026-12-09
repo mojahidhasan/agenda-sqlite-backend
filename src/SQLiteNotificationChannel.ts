@@ -101,10 +101,12 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
   }
 
   setClient(client: Client): void {
+    if (this.client !== client) {
+      this.initialized = false;
+      this.cursorInitialized = false;
+      this.cursor = 0;
+    }
     this.client = client;
-    this.initialized = false;
-    this.cursorInitialized = false;
-    this.cursor = 0;
   }
 
   async connect(): Promise<void> {

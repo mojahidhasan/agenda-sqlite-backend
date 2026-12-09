@@ -300,17 +300,27 @@ export class SQLiteJobRepository implements JobRepository {
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const orderBy = `${this.toOrderByClause(sort)}, id ASC`;
 
-    if (data === undefined && state === undefined) {
+    if (data === undefined) {
+      const now = new Date();
+      const stateParams: InValue[] = state === undefined ? [] : [now.getTime()];
+      const stateValue: InValue[] = state === undefined ? [] : [state];
+      const fromSql =
+        state === undefined
+          ? `${this.table} ${where}`
+          : `(SELECT *, ${this.stateCaseSql()} AS _state FROM ${this.table} ${where}) WHERE _state = ?`;
       const page = await exec(
         this.client,
-        `SELECT *, COUNT(*) OVER () AS total FROM ${this.table} ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
-        [...params, limit, skip]
+        `SELECT *, COUNT(*) OVER () AS total FROM ${fromSql} ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
+        [...stateParams, ...params, ...stateValue, limit, skip]
       );
-      const now = new Date();
       let total = num(page.rows[0]?.total) ?? 0;
       if (page.rows.length === 0) {
         // COUNT(*) OVER () only exists on returned rows; a page past the end has none.
-        const count = await exec(this.client, `SELECT COUNT(*) AS total FROM ${this.table} ${where}`, params);
+        const count = await exec(this.client, `SELECT COUNT(*) AS total FROM ${fromSql}`, [
+          ...stateParams,
+          ...params,
+          ...stateValue,
+        ]);
         total = num(count.rows[0]?.total) ?? 0;
       }
       return {
@@ -325,10 +335,16 @@ export class SQLiteJobRepository implements JobRepository {
     const jobsWithState: JobWithState[] = [];
 
     for (;;) {
+      const scanSql =
+        state === undefined
+          ? `SELECT * FROM ${this.table} ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`
+          : `SELECT * FROM (SELECT *, ${this.stateCaseSql()} AS _state FROM ${this.table} ${where}) WHERE _state = ? ORDER BY ${orderBy} LIMIT ? OFFSET ?`;
       const result = await exec(
         this.client,
-        `SELECT * FROM ${this.table} ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
-        [...params, QUERY_PAGE_SIZE, offset]
+        scanSql,
+        state === undefined
+          ? [...params, QUERY_PAGE_SIZE, offset]
+          : [now.getTime(), ...params, state, QUERY_PAGE_SIZE, offset]
       );
 
       if (result.rows.length === 0) break;
@@ -338,13 +354,6 @@ export class SQLiteJobRepository implements JobRepository {
         if (data !== undefined && !jsonContains(job.data, data)) continue;
 
         const jobWithState = this.withState(job, now);
-        if (state) {
-          if (state === 'paused') {
-            if (jobWithState.disabled !== true) continue;
-          } else if (jobWithState.state !== state) {
-            continue;
-          }
-        }
 
         const matchIndex = total++;
         if (matchIndex >= skip && jobsWithState.length < limit) {

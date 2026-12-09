@@ -602,6 +602,22 @@ describe('SQLiteJobRepository', () => {
     expect(result.total).toBe(1);
   });
 
+  it('filters by every state in SQL with correct past-end total', async () => {
+    await repository.saveJob(makeJob({ name: 's1', nextRunAt: new Date(Date.now() + 60_000) }), undefined);
+    await repository.saveJob(makeJob({ name: 'q1', nextRunAt: new Date(Date.now() - 60_000) }), undefined);
+
+    const scheduled = await repository.queryJobs({ state: 'scheduled' });
+    expect(scheduled.jobs.map((j) => j.name)).toEqual(['s1']);
+
+    const pastEnd = await repository.queryJobs({ state: 'scheduled', skip: 100, limit: 10 });
+    expect(pastEnd.jobs).toEqual([]);
+    expect(pastEnd.total).toBe(1);
+
+    const combined = await repository.queryJobs({ state: 'queued', data: { hello: 'world' } });
+    expect(combined.total).toBe(1);
+    expect(combined.jobs.map((j) => j.name)).toEqual(['q1']);
+  });
+
   it('throws on corrupt stored job data', async () => {
     const saved = await repository.saveJob(makeJob({ name: 'corrupt' }), undefined);
     await sqlite.client.execute({

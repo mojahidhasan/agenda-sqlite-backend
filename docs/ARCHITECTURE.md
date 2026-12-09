@@ -65,7 +65,7 @@ Dates are integer epoch milliseconds; `data`, `skip_days`, and log `meta` are JS
 
 ### 1. Startup
 
-User config → `SQLiteBackend` constructor: if a `client` was supplied it is adopted (`ownsConnection=false`, any `url`/`authToken` ignored); otherwise `authToken` triggers the secure-scheme check on `url` and `syncUrl`, then `createClient` runs. All three components share the one client.
+User config → `SQLiteBackend` constructor: if a `client` was supplied it is adopted (`ownsConnection=false`; `url`/`authToken` must be absent, the constructor throws when they are combined with `client`); otherwise `authToken` triggers the secure-scheme check on `url` and `syncUrl`, then `createClient` runs. All three components share the one client.
 
 Agenda calls `backend.connect()`: the repository sets `PRAGMA busy_timeout`/`journal_mode=WAL` **only** when `client.protocol === 'file'` (remote libsql rejects local PRAGMAs), creates table and indexes, runs the three additive migrations swallowing only "duplicate column" errors, and drops/recreates the `updated_at` trigger. When Agenda starts — only if the built-in channel was enabled (`disableNotifications: false`, off by default) or supplied — it connects the notification channel: schema ensured, cursor seeded to the current `MAX(id)` so a fresh process does not replay history, a one-time console warning explains that SQLite has no native notifications and the channel polls, then polling begins.
 

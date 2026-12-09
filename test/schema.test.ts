@@ -71,11 +71,15 @@ describe('schema', () => {
       await client.execute(getCreateTableSQL('recursive_jobs'));
       await client.executeMultiple(getUpdateTimestampTriggerSQL('recursive_jobs'));
       await client.execute('PRAGMA recursive_triggers = ON');
+      const pragma = await client.execute('PRAGMA recursive_triggers');
+      expect(Number(pragma.rows[0]?.recursive_triggers)).toBe(1);
       await client.execute({
         sql: 'INSERT INTO recursive_jobs (id,name,priority,type,data,disabled,fork,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)',
         args: ['r1', 'n', 0, 'normal', '{}', 0, 0, 1, 1],
       });
       await expect(client.execute("UPDATE recursive_jobs SET priority = 1 WHERE id = 'r1'")).resolves.toBeDefined();
+      const row = await client.execute("SELECT updated_at FROM recursive_jobs WHERE id = 'r1'");
+      expect(Number(row.rows[0]?.updated_at)).toBeGreaterThan(1);
     } finally {
       await sqlite.disconnect();
     }

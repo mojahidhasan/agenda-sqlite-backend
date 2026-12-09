@@ -65,6 +65,26 @@ describe('redactMeta', () => {
     });
   });
 
+  it('redacts auth compounds and all-caps concatenations', () => {
+    expect(redactMeta({ AUTH_KEY: 'a', authKey: 'b', authCode: 'c', SECRETKEY: 'd', PWDHASH: 'e' })).toEqual({
+      AUTH_KEY: '[REDACTED]',
+      authKey: '[REDACTED]',
+      authCode: '[REDACTED]',
+      SECRETKEY: '[REDACTED]',
+      PWDHASH: '[REDACTED]',
+    });
+  });
+
+  it('keeps harmless words around sensitive stems visible', () => {
+    expect(redactMeta({ author: 'a', authors: 'b', authentic: 'c', secretary: 'd', authOrigin: 'e' })).toEqual({
+      author: 'a',
+      authors: 'b',
+      authentic: 'c',
+      secretary: 'd',
+      authOrigin: 'e',
+    });
+  });
+
   it('redacts every casing of a sensitive key', () => {
     expect(redactMeta({ Token: 'a', TOKEN: 'b', tOkEn: 'c', author: 'keep' })).toEqual({
       Token: '[REDACTED]',

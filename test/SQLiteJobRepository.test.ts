@@ -146,6 +146,7 @@ describe('SQLiteJobRepository', () => {
       );
     }
     let pageRows = 0;
+    let keysetPages = 0;
     const base = sqlite.client;
     const wrapped = {
       protocol: base.protocol,
@@ -153,6 +154,7 @@ describe('SQLiteJobRepository', () => {
         const sql = typeof statement === 'string' ? statement : statement.sql;
         const result = await base.execute(statement as never);
         if (sql.includes('agenda_jobs') && sql.includes('LIMIT ?') && !sql.includes('COUNT(')) {
+          if (sql.includes('id > ?')) keysetPages++;
           // OFFSET pages re-walk every earlier row, so count rows visited, not just returned.
           const args = typeof statement === 'string' ? [] : (statement.args ?? []);
           const offset = sql.includes('OFFSET') ? Number(args[args.length - 1]) : 0;
@@ -162,7 +164,7 @@ describe('SQLiteJobRepository', () => {
       },
     } as unknown as Client;
     const repo = new SQLiteJobRepository({ client: wrapped, ensureSchema: false });
-    const result = await repo.queryJobs({ data: { tag: 'x' }, limit: 5, sort: { nextRunAt: 'desc' } });
+    const result = await repo.queryJobs({ data: { tag: 'x' }, search: 'scan-', limit: 5, sort: { nextRunAt: 'desc' } });
     expect(result.total).toBe(1200);
     expect(result.jobs.map((job) => job.name)).toEqual([
       'scan-1199',
@@ -171,6 +173,7 @@ describe('SQLiteJobRepository', () => {
       'scan-1196',
       'scan-1195',
     ]);
+    expect(keysetPages).toBe(2); // 1200 rows: pages of 500, 500, 200; the last two use `where AND id > ?`
     expect(pageRows).toBe(1200); // every row visited exactly once
   });
 
@@ -186,6 +189,14 @@ describe('SQLiteJobRepository', () => {
       { id: 'id-7', name: 'hotel', nextRunAt: 3, lastRunAt: null, lastFinishedAt: null, priority: 0, data: { k: 7 } },
       { id: 'id-8', name: '！', nextRunAt: 4, lastRunAt: 1, lastFinishedAt: 1, priority: 0, data: { k: 9 } },
       { id: 'id-9', name: '😀', nextRunAt: 4, lastRunAt: 1, lastFinishedAt: 1, priority: 0, data: { k: 10 } },
+      { id: 'id-10', name: 'num-b', nextRunAt: 5, lastRunAt: 1, lastFinishedAt: 1, priority: 0, data: 2 },
+      { id: 'id-11', name: 'num-a', nextRunAt: 5, lastRunAt: 1, lastFinishedAt: 1, priority: 0, data: 2 },
+      { id: 'id-12', name: 'str-b', nextRunAt: 5, lastRunAt: 1, lastFinishedAt: 1, priority: 0, data: 'two' },
+      { id: 'id-13', name: 'str-a', nextRunAt: 5, lastRunAt: 1, lastFinishedAt: 1, priority: 0, data: 'two' },
+      { id: 'id-14', name: 'bool-b', nextRunAt: 5, lastRunAt: 1, lastFinishedAt: 1, priority: 0, data: true },
+      { id: 'id-15', name: 'bool-a', nextRunAt: 5, lastRunAt: 1, lastFinishedAt: 1, priority: 0, data: true },
+      { id: 'id-16', name: 'null-b', nextRunAt: 5, lastRunAt: 1, lastFinishedAt: 1, priority: 0, data: null },
+      { id: 'id-17', name: 'null-a', nextRunAt: 5, lastRunAt: 1, lastFinishedAt: 1, priority: 0, data: null },
     ];
     for (const seed of seeds) {
       await sqlite.client.execute({
@@ -232,16 +243,30 @@ describe('SQLiteJobRepository', () => {
       }),
     ];
 
+    const groups: Array<{ label: string; filter: unknown; names: string[] }> = [
+      {
+        label: 'object data',
+        filter: {},
+        names: seeds.filter((seed) => seed.data !== null && typeof seed.data === 'object').map((seed) => seed.name),
+      },
+      { label: 'number data', filter: 2, names: ['num-a', 'num-b'] },
+      { label: 'string data', filter: 'two', names: ['str-a', 'str-b'] },
+      { label: 'boolean data', filter: true, names: ['bool-a', 'bool-b'] },
+      { label: 'null data', filter: null, names: ['null-a', 'null-b'] },
+    ];
+
     for (const repo of repositories) {
       for (const { label, sort } of sorts) {
-        const options = { sort, skip: 1, limit: 3 };
-        const plain = await repo.queryJobs(options);
-        const filtered = await repo.queryJobs({ data: {}, ...options });
-        expect(filtered.total, label).toBe(plain.total);
-        expect(
-          filtered.jobs.map((job) => job.name),
-          label
-        ).toEqual(plain.jobs.map((job) => job.name));
+        for (const group of groups) {
+          const options = { names: group.names, sort, skip: 1, limit: 3 };
+          const plain = await repo.queryJobs(options);
+          const filtered = await repo.queryJobs({ data: group.filter, ...options });
+          expect(filtered.total, `${label} ${group.label}`).toBe(plain.total);
+          expect(
+            filtered.jobs.map((job) => job.name),
+            `${label} ${group.label}`
+          ).toEqual(plain.jobs.map((job) => job.name));
+        }
       }
     }
   });

@@ -7,12 +7,20 @@ interface MetaBudget {
   remaining: number;
 }
 const SENSITIVE_KEY_PATTERN =
-  /(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|authorization|credential|auth(?:entication|[_-]?(?:token|header)|$))(?:s?(?:$|[_-]|\d))/;
+  /(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|authorization|credential|auth(?:entication|[_-]?(?:token|header|key|code)|$))(?:s?(?:$|[_-]|\d))/;
+
+// All-caps concatenations have no separator before the next word (SECRETKEY, PWDHASH),
+// so the next letter is the boundary. Written in lowercase space: [a-z] is an uppercase
+// continuation, and the pattern only runs on keys that are entirely uppercase.
+const SENSITIVE_UPPERCASE_KEY_PATTERN =
+  /(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|authorization|credential|auth(?:entication|[_-]?(?:token|header|key|code)|$))(?:s?(?:$|[_-]|\d|[a-z]))/;
 
 function isSensitiveKey(key: string): boolean {
   // A camelCase boundary is a separator too, so tokenValue matches like token_value.
+  const lower = key.toLowerCase();
   const camelSplit = key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
-  return SENSITIVE_KEY_PATTERN.test(key.toLowerCase()) || SENSITIVE_KEY_PATTERN.test(camelSplit);
+  if (SENSITIVE_KEY_PATTERN.test(lower) || SENSITIVE_KEY_PATTERN.test(camelSplit)) return true;
+  return key === key.toUpperCase() && SENSITIVE_UPPERCASE_KEY_PATTERN.test(lower);
 }
 
 const SECRET_PATTERNS: Array<[RegExp, string]> = [

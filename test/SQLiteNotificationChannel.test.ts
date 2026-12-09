@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { toJobId } from 'agenda';
 import type { JobNotification, JobStateNotification } from 'agenda';
 import { SQLiteNotificationChannel } from '../src/SQLiteNotificationChannel.js';
@@ -477,5 +477,27 @@ describe('SQLiteNotificationChannel', () => {
     });
     await waitFor(() => received.length === 1);
     expect(received[0]).toBe('late');
+  });
+
+  it('warns once that notifications poll instead of using native support', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const ch = new SQLiteNotificationChannel({
+      client: sqlite.client,
+      tableName: 'agenda_notifications_warn',
+      channelName: 'agenda_jobs',
+      pollIntervalMs: 10,
+    });
+    try {
+      await ch.connect();
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0][0])).toMatch(/SQLite has no native notification support/);
+      expect(String(warn.mock.calls[0][0])).toMatch(/polling/);
+      await ch.disconnect();
+      await ch.connect();
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+      await ch.disconnect();
+    }
   });
 });

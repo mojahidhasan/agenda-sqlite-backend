@@ -242,6 +242,8 @@ Set `redactSecrets: false` only for trusted data.
 
 Notifications are off by default. Enable the built-in channel first:
 
+> **Warning:** SQLite has no native notification support (no `LISTEN/NOTIFY`). The built-in channel works by **polling** the notifications table on every connected process (backing off when idle), which on remote Turso/libsql databases means continuous read queries. Leave notifications disabled unless you need cross-process wakeups, or supply your own `NotificationChannel`. Enabling the built-in channel prints this warning once when it connects.
+
 ```ts
 import { SQLiteBackend } from 'agenda-sqlite-backend';
 

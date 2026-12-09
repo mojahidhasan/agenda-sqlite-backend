@@ -73,6 +73,7 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
   private lastCleanupAt = 0;
   private failedRowId = -1;
   private failedAttempts = 0;
+  private pollingWarningShown = false;
 
   constructor(config: SQLiteNotificationChannelConfig = {}) {
     super(config);
@@ -115,6 +116,16 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
       if (!this.cursorInitialized) {
         this.cursor = await this.currentMaxId();
         this.cursorInitialized = true;
+      }
+      if (!this.pollingWarningShown) {
+        this.pollingWarningShown = true;
+        console.warn(
+          `[agenda-sqlite-backend] WARNING: SQLite has no native notification support (no LISTEN/NOTIFY). ` +
+            `The built-in notification channel works by polling the "${this.tableName}" table every ${this.pollIntervalMs}ms ` +
+            `on every connected process (backing off to ${MAX_POLL_BACKOFF_MS}ms when idle). ` +
+            `On remote Turso/libsql databases this adds continuous read queries. ` +
+            `Leave notifications disabled (the default) unless you need cross-process wakeups, or supply your own NotificationChannel.`
+        );
       }
       this.lastCleanupAt = 0;
       this.setState('connected');

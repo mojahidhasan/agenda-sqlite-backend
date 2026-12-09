@@ -1,8 +1,59 @@
 # AGENTS.md
 
-Instructions for coding agents in this repository. Explicit user requests override this file. Keep it short and current.
+Instructions for AI coding tools working in this repository: repo-specific conventions, commands, and strict rules. Explicit user requests override this file. Keep it short and current — when a rule here stops being true, update the rule in the same change.
 
-## Quick rules
+Companion docs: `README.md` (user guide), `docs/PRODUCT.md` (problem, personas, scope), `docs/ARCHITECTURE.md` (layout and data flow), `docs/ADR.md` (decision history).
+
+## Project snapshot
+
+ESM TypeScript package (`agenda-sqlite-backend`) implementing Agenda v6's `AgendaBackend` interface on SQLite/libsql/Turso via `@libsql/client`. Node `>=20.0.0`. Single package; no nested `AGENTS.md` needed.
+
+| Area                                     | Files                                                                               |
+| ---------------------------------------- | ----------------------------------------------------------------------------------- |
+| Public API (changing either is breaking) | `src/index.ts`, `./testing` subpath (`src/testing.ts`)                              |
+| Job repository                           | `src/SQLiteJobRepository.ts`                                                        |
+| Job logger                               | `src/SQLiteJobLogger.ts`                                                            |
+| Notifications                            | `src/SQLiteNotificationChannel.ts`                                                  |
+| Redaction                                | `src/redact.ts`                                                                     |
+| Schema DDL                               | `src/schema.ts`                                                                     |
+| Public types                             | `src/types.ts`                                                                      |
+| Composition root                         | `src/SQLiteBackend.ts`                                                              |
+| Tests                                    | `test/*.test.ts`, using `mockSQLite()` from `src/testing.ts`                        |
+| Human docs                               | `README.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `CHANGELOG.md`, `SECURITY.md` |
+
+## Source of truth
+
+Installed Agenda declarations and runtime win over memory and over the upstream guide. Before using any Agenda API, read the matching declaration:
+
+- `node_modules/agenda/dist/types/JobRepository.d.ts`
+- `node_modules/agenda/dist/types/NotificationChannel.d.ts`
+- `node_modules/agenda/dist/types/JobLogger.d.ts`
+- `node_modules/agenda/dist/types/AgendaBackend.d.ts`
+- `node_modules/agenda/dist/types/JobQuery.d.ts`
+
+Upstream driver guide, background only: https://github.com/agenda/agenda/blob/main/docs/custom-database-driver.md
+
+If guide and installed interface conflict, follow the installed interface and note the conflict.
+
+## Commands
+
+Run from the repository root:
+
+```bash
+npm install
+npm run check        # lint + typecheck + tests + audit
+npm run typecheck
+npm run build
+npm test
+npm run test:coverage
+npm audit
+npm pack --dry-run
+npx vitest run test/SQLiteNotificationChannel.test.ts   # one focused suite
+```
+
+Do not add formatting config or new lint plugins without explicit approval.
+
+## Boundaries
 
 Always:
 
@@ -30,79 +81,12 @@ Ask first before:
 
 Loop: understand → decide → slice → test → review → ship.
 
-- Before code: restate the task, surface assumptions, read source, test, and installed type. Ask only if the answer changes design.
-- Decide: smallest complete change. No new abstraction, option, dependency, or config without a need. Record deviations.
-- Build in thin slices. Each slice: failing test → smallest fix → green test → behavior-preserving refactor → focused and full checks.
-- Gate each slice: edge cases, security boundaries, simplicity, bounded work, and compatibility with callers, docs, and changelog.
-- Finish: fresh verification, diff review, atomic commit, CI green. Release only with version, changelog, tag, and approval.
-- Never: guess APIs, disable tests, mix refactor with feature, add auth or tenancy, or claim done without evidence.
-
-## What this is
-
-ESM TypeScript package implementing Agenda v6 `AgendaBackend` on SQLite/libsql/Turso.
-
-- Public API: `src/index.ts` and the `./testing` subpath. Changing either is breaking.
-- Repository: `src/SQLiteJobRepository.ts`. Logger: `src/SQLiteJobLogger.ts`.
-- Notifications: `src/SQLiteNotificationChannel.ts`. Redaction: `src/redact.ts`.
-- Schema DDL: `src/schema.ts`. Public types: `src/types.ts`.
-- Tests: `test/*.test.ts`, using `mockSQLite()` from `src/testing.ts`.
-- Human docs: `README.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `CHANGELOG.md`.
-- Single package; no nested `AGENTS.md` needed.
-
-## Source of truth
-
-Installed Agenda declarations and runtime win over memory and over the upstream guide:
-
-- `node_modules/agenda/dist/types/JobRepository.d.ts`
-- `node_modules/agenda/dist/types/NotificationChannel.d.ts`
-- `node_modules/agenda/dist/types/JobLogger.d.ts`
-- `node_modules/agenda/dist/types/AgendaBackend.d.ts`
-- `node_modules/agenda/dist/types/JobQuery.d.ts`
-
-Upstream driver guide, background only: https://github.com/agenda/agenda/blob/main/docs/custom-database-driver.md
-
-If guide and installed interface conflict, follow the installed interface and note the conflict.
-
-## Commands
-
-Run from the repository root:
-
-```bash
-npm install
-npm run check
-npm run typecheck
-npm run build
-npm test
-npm run test:coverage
-npm audit
-npm pack --dry-run
-npx vitest run test/SQLiteNotificationChannel.test.ts
-```
-
-`npm run check` runs lint, typecheck, tests, and audit. Do not add formatting config or new lint plugins without explicit approval.
-
-## Validation by change type
-
-- Code or test change: `npm run check` and `npm run format:check`. If formatting fails, run `npm run format`, then both checks again.
-- Schema change: also run `npm run build`.
-- Docs-only change: no test run needed.
-- Release: all checks plus `npm pack --dry-run`.
-
-Fix every failure before finishing. Report only commands run for the current change.
-
-## Live integration checks
-
-Real-world validation happens in a separate consumer app, not in this package's test suite. The email-worker demo used for live Turso and local SQLite runs lives outside this repo at `../agenda-email-worker-demo` in this workspace. Its credentials stay in its own `.env`; never copy them here. Sending real email or writing to a shared Turso database is an external side effect: ask before running it.
-
-## Change map
-
-| Change                     | Touch these files                                                                       |
-| -------------------------- | --------------------------------------------------------------------------------------- |
-| New backend option         | `src/types.ts`, `src/SQLiteBackend.ts`, consuming class, `README.md`, tests             |
-| Schema change              | `src/schema.ts`, `SQLiteJobRepository.connect()`, `test/schema.test.ts`, `CHANGELOG.md` |
-| Notification change        | `src/SQLiteNotificationChannel.ts`, notification tests, `README.md`                     |
-| Logger or redaction change | `src/SQLiteJobLogger.ts`, `src/redact.ts`, logger tests                                 |
-| Public export change       | `src/index.ts`, `README.md`, `CHANGELOG.md`                                             |
+- **Before code:** restate the task, surface assumptions, read source, test, and installed type. Ask only if the answer changes design.
+- **Decide:** smallest complete change. No new abstraction, option, dependency, or config without a need. Record deviations.
+- **Build in thin slices.** Each slice: failing test → smallest fix → green test → behavior-preserving refactor → focused and full checks.
+- **Gate each slice:** edge cases, security boundaries, simplicity, bounded work, and compatibility with callers, docs, and changelog.
+- **Finish:** fresh verification, diff review, atomic commit, CI green. Release only with version, changelog, tag, and approval.
+- **Never:** guess APIs, disable tests, mix refactor with feature, add auth or tenancy, or claim done without evidence.
 
 ## Code rules
 
@@ -128,6 +112,29 @@ Real-world validation happens in a separate consumer app, not in this package's 
 - `getQueueSize` uses strict `< now`.
 - Metadata redaction covers class instances, BigInt, arrays, and a total character budget.
 - Default notification source is unset; an Agenda instance name is used when present.
+
+## Change map
+
+| Change                     | Touch these files                                                                       |
+| -------------------------- | --------------------------------------------------------------------------------------- |
+| New backend option         | `src/types.ts`, `src/SQLiteBackend.ts`, consuming class, `README.md`, tests             |
+| Schema change              | `src/schema.ts`, `SQLiteJobRepository.connect()`, `test/schema.test.ts`, `CHANGELOG.md` |
+| Notification change        | `src/SQLiteNotificationChannel.ts`, notification tests, `README.md`                     |
+| Logger or redaction change | `src/SQLiteJobLogger.ts`, `src/redact.ts`, logger tests                                 |
+| Public export change       | `src/index.ts`, `README.md`, `CHANGELOG.md`                                             |
+
+## Validation by change type
+
+- Code or test change: `npm run check` and `npm run format:check`. If formatting fails, run `npm run format`, then both checks again.
+- Schema change: also run `npm run build`.
+- Docs-only change: no test run needed.
+- Release: all checks plus `npm pack --dry-run`.
+
+Fix every failure before finishing. Report only commands run for the current change.
+
+## Live integration checks
+
+Real-world validation happens in a separate consumer app, not in this package's test suite. The email-worker demo used for live Turso and local SQLite runs lives outside this repo at `../agenda-email-worker-demo` in this workspace. Its credentials stay in its own `.env`; never copy them here. Sending real email or writing to a shared Turso database is an external side effect: ask before running it.
 
 ## Skills
 

@@ -313,4 +313,36 @@ describe('SQLiteNotificationChannel', () => {
       await reconnectChannel.disconnect();
     }
   });
+
+  it('reconnects after a connect failure without an error listener', async () => {
+    const ch = new SQLiteNotificationChannel({
+      tableName: 'agenda_notifications_nolistener',
+      channelName: 'agenda_jobs',
+      pollIntervalMs: 10,
+      reconnect: { enabled: true, maxAttempts: 3, initialDelayMs: 5, maxDelayMs: 10 },
+    });
+    // deliberately no ch.on('error', ...)
+    try {
+      await expect(ch.connect()).rejects.toThrow('requires');
+      expect(ch.state).toBe('reconnecting');
+      ch.setClient(sqlite.client);
+      await waitFor(() => ch.state === 'connected');
+    } finally {
+      await ch.disconnect();
+    }
+  });
+
+  it('survives poll failures without an error listener', async () => {
+    const ch = new SQLiteNotificationChannel({
+      client: sqlite.client,
+      tableName: 'agenda_notifications_pollfail',
+      channelName: 'agenda_jobs',
+      pollIntervalMs: 5,
+      reconnect: { enabled: true, maxAttempts: 2, initialDelayMs: 5, maxDelayMs: 5 },
+    });
+    await ch.connect();
+    await sqlite.client.execute('DROP TABLE agenda_notifications_pollfail');
+    await waitFor(() => ch.state === 'reconnecting' || ch.state === 'error');
+    await ch.disconnect();
+  });
 });

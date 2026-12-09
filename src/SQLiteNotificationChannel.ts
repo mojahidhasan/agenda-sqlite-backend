@@ -85,6 +85,9 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
 
   constructor(config: SQLiteNotificationChannelConfig = {}) {
     super(config);
+    // Emitting 'error' with no listener throws in Node; this keeps
+    // emit('error', ...) safe when the user never attaches one.
+    this.on('error', () => {});
     this.tableName = config.tableName ?? 'agenda_notifications';
     this.table = assertTableName(this.tableName);
     this.ensureSchema = config.ensureSchema ?? true;

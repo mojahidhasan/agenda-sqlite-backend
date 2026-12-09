@@ -9,6 +9,7 @@
 ### Changed
 
 - `SQLiteBackend` now rejects passing `client` together with `url` or `authToken` instead of silently ignoring them.
+- Removed unused public type exports `JsonValue` and `SQLiteExecutor`.
 
 ## [0.1.2] - 2026-12-07
 

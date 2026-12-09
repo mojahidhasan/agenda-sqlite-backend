@@ -1,8 +1,6 @@
 import type { Client, Config, Transaction } from '@libsql/client';
 import type { NotificationChannel, NotificationChannelConfig, SortDirection } from 'agenda';
 
-export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
-
 export interface SQLiteSort {
   nextRunAt?: SortDirection;
   priority?: SortDirection;

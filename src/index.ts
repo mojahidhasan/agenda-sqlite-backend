@@ -12,8 +12,6 @@ export type {
   SQLiteNotificationRow,
   SQLiteLogRow,
   SQLiteSort,
-  SQLiteExecutor,
-  JsonValue,
 } from './types.js';
 
 export {

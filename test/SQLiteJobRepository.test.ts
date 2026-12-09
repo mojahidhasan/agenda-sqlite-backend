@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Client } from '@libsql/client';
-import type { JobParameters } from 'agenda';
+import type { JobParameters, JobsSort } from 'agenda';
 import { SQLiteJobRepository } from '../src/SQLiteJobRepository.js';
 import { getUpdateTimestampTriggerSQL } from '../src/schema.js';
 import { mockSQLite } from '../src/testing.js';
@@ -126,6 +126,114 @@ describe('SQLiteJobRepository', () => {
     const result = await capped.queryJobs({ limit: 10000, data: { hello: 'world' }, sort: { nextRunAt: 'asc' } });
     expect(result.total).toBe(501);
     expect(result.jobs).toHaveLength(2);
+  });
+
+  it('scans data filters once without offset re-reads', async () => {
+    for (let index = 0; index < 1200; index++) {
+      await repository.saveJob(
+        makeJob({ name: `scan-${index}`, nextRunAt: new Date(index), data: { tag: 'x' } }),
+        undefined
+      );
+    }
+    let pageRows = 0;
+    const base = sqlite.client;
+    const wrapped = {
+      protocol: base.protocol,
+      execute: async (statement: { sql: string; args?: never[] } | string) => {
+        const sql = typeof statement === 'string' ? statement : statement.sql;
+        const result = await base.execute(statement as never);
+        if (sql.includes('agenda_jobs') && sql.includes('LIMIT ?') && !sql.includes('COUNT(')) {
+          // OFFSET pages re-walk every earlier row, so count rows visited, not just returned.
+          const args = typeof statement === 'string' ? [] : (statement.args ?? []);
+          const offset = sql.includes('OFFSET') ? Number(args[args.length - 1]) : 0;
+          pageRows += offset + result.rows.length;
+        }
+        return result;
+      },
+    } as unknown as Client;
+    const repo = new SQLiteJobRepository({ client: wrapped, ensureSchema: false });
+    const result = await repo.queryJobs({ data: { tag: 'x' }, limit: 5, sort: { nextRunAt: 'desc' } });
+    expect(result.total).toBe(1200);
+    expect(result.jobs.map((job) => job.name)).toEqual([
+      'scan-1199',
+      'scan-1198',
+      'scan-1197',
+      'scan-1196',
+      'scan-1195',
+    ]);
+    expect(pageRows).toBe(1200); // every row visited exactly once
+  });
+
+  it('keeps data-filtered order identical to the SQL path for every sort', async () => {
+    const seeds = [
+      { id: 'id-0', name: 'delta', nextRunAt: 2, lastRunAt: 1, lastFinishedAt: 3, priority: 1, data: { k: 2 } },
+      { id: 'id-1', name: 'alpha', nextRunAt: 1, lastRunAt: null, lastFinishedAt: 1, priority: 1, data: { k: 1 } },
+      { id: 'id-2', name: 'echo', nextRunAt: 2, lastRunAt: 2, lastFinishedAt: null, priority: 0, data: { k: 4 } },
+      { id: 'id-3', name: 'bravo', nextRunAt: 1, lastRunAt: 2, lastFinishedAt: 2, priority: 2, data: { k: 3 } },
+      { id: 'id-4', name: 'charlie', nextRunAt: null, lastRunAt: null, lastFinishedAt: 2, priority: 2, data: { k: 6 } },
+      { id: 'id-5', name: 'foxtrot', nextRunAt: 3, lastRunAt: 1, lastFinishedAt: null, priority: 0, data: { k: 5 } },
+      { id: 'id-6', name: 'golf', nextRunAt: null, lastRunAt: 3, lastFinishedAt: 1, priority: 1, data: { k: 8 } },
+      { id: 'id-7', name: 'hotel', nextRunAt: 3, lastRunAt: null, lastFinishedAt: null, priority: 0, data: { k: 7 } },
+      { id: 'id-8', name: '！', nextRunAt: 4, lastRunAt: 1, lastFinishedAt: 1, priority: 0, data: { k: 9 } },
+      { id: 'id-9', name: '😀', nextRunAt: 4, lastRunAt: 1, lastFinishedAt: 1, priority: 0, data: { k: 10 } },
+    ];
+    for (const seed of seeds) {
+      await sqlite.client.execute({
+        sql: `INSERT INTO agenda_jobs (id,name,priority,next_run_at,type,data,disabled,fork,last_run_at,last_finished_at,created_at,updated_at)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+        args: [
+          seed.id,
+          seed.name,
+          seed.priority,
+          seed.nextRunAt,
+          'normal',
+          JSON.stringify(seed.data),
+          0,
+          0,
+          seed.lastRunAt,
+          seed.lastFinishedAt,
+          1,
+          1,
+        ],
+      });
+    }
+
+    const sorts: Array<{ label: string; sort?: JobsSort }> = [
+      { label: 'default' },
+      { label: 'empty sort', sort: {} },
+      { label: 'nextRunAt asc', sort: { nextRunAt: 'asc' } },
+      { label: 'nextRunAt desc', sort: { nextRunAt: 'desc' } },
+      { label: 'lastRunAt asc', sort: { lastRunAt: 'asc' } },
+      { label: 'lastFinishedAt desc', sort: { lastFinishedAt: 'desc' } },
+      { label: 'priority asc', sort: { priority: 'asc' } },
+      { label: 'name desc', sort: { name: 'desc' } },
+      { label: 'data asc', sort: { data: 'asc' } },
+      { label: 'combined', sort: { nextRunAt: 'asc', priority: 'asc', name: 'desc' } },
+    ];
+
+    const repositories = [
+      repository,
+      new SQLiteJobRepository({ client: sqlite.client, tableName: 'agenda_jobs', ensureSchema: false, sort: {} }),
+      new SQLiteJobRepository({
+        client: sqlite.client,
+        tableName: 'agenda_jobs',
+        ensureSchema: false,
+        sort: { nextRunAt: 'desc' },
+      }),
+    ];
+
+    for (const repo of repositories) {
+      for (const { label, sort } of sorts) {
+        const options = { sort, skip: 1, limit: 3 };
+        const plain = await repo.queryJobs(options);
+        const filtered = await repo.queryJobs({ data: {}, ...options });
+        expect(filtered.total, label).toBe(plain.total);
+        expect(
+          filtered.jobs.map((job) => job.name),
+          label
+        ).toEqual(plain.jobs.map((job) => job.name));
+      }
+    }
   });
 
   it('skips local-only pragmas for remote clients', async () => {

@@ -98,6 +98,35 @@ function bool(value: unknown): boolean {
   return value === 1 || value === '1' || value === true;
 }
 
+function compareSortValues(a: unknown, b: unknown, direction: SortDirection, nullsLast: boolean): number {
+  const aNull = a === null || a === undefined;
+  const bNull = b === null || b === undefined;
+  if (aNull || bNull) {
+    if (aNull && bNull) return 0;
+    const nullFirst = !nullsLast && direction === 'asc';
+    return aNull === nullFirst ? -1 : 1;
+  }
+  const left = a instanceof Date ? a.getTime() : a;
+  const right = b instanceof Date ? b.getTime() : b;
+  let result: number;
+  if (typeof left === 'number' && typeof right === 'number') result = left - right;
+  else if (typeof left === 'number') result = -1;
+  else if (typeof right === 'number') result = 1;
+  else {
+    // SQLite's BINARY collation compares UTF-8 bytes; JS string order is UTF-16 code units.
+    result = Buffer.compare(Buffer.from(String(left)), Buffer.from(String(right)));
+  }
+  return direction === 'asc' ? result : -result;
+}
+
+// Mirrors what json_extract(data, '$') returns for each stored JSON value.
+function dataSortValue(data: unknown): unknown {
+  if (data === null || data === undefined) return null;
+  if (typeof data === 'number' || typeof data === 'string') return data;
+  if (typeof data === 'boolean') return data ? 1 : 0;
+  return JSON.stringify(data);
+}
+
 function toMs(value: Date | number | string | null | undefined): number | null {
   if (value === null || value === undefined) return null;
   if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.getTime() : null;
@@ -309,42 +338,85 @@ export class SQLiteJobRepository implements JobRepository {
     }
 
     const now = new Date();
+    const compare = this.createJobComparator(sort);
+    // shortcut: buffers up to skip + limit whole rows, so a deep skip costs memory proportional
+    // to skip; keep only sort keys and re-read the final page by id if that becomes a problem.
+    const capacity = skip + limit;
+    const best: JobParameters[] = [];
     let total = 0;
-    let offset = 0;
-    const jobsWithState: JobWithState[] = [];
+    let lastId: string | undefined;
 
     for (;;) {
+      const keysetWhere = lastId === undefined ? where : `${where ? `${where} AND` : 'WHERE'} id > ?`;
+      const scanParams = lastId === undefined ? params : [...params, lastId];
       const scanSql =
         state === undefined
-          ? `SELECT * FROM ${this.table} ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`
-          : `SELECT * FROM (SELECT *, ${this.stateCaseSql()} AS _state FROM ${this.table} ${where}) WHERE _state = ? ORDER BY ${orderBy} LIMIT ? OFFSET ?`;
+          ? `SELECT * FROM ${this.table} ${keysetWhere} ORDER BY id ASC LIMIT ?`
+          : `SELECT * FROM (SELECT *, ${this.stateCaseSql()} AS _state FROM ${this.table} ${keysetWhere}) WHERE _state = ? ORDER BY id ASC LIMIT ?`;
       const result = await exec(
         this.client,
         scanSql,
-        state === undefined
-          ? [...params, QUERY_PAGE_SIZE, offset]
-          : [now.getTime(), ...params, state, QUERY_PAGE_SIZE, offset]
+        state === undefined ? [...scanParams, QUERY_PAGE_SIZE] : [now.getTime(), ...scanParams, state, QUERY_PAGE_SIZE]
       );
 
       if (result.rows.length === 0) break;
 
       for (const row of result.rows) {
         const job = this.rowToJob(row as unknown as SQLiteJobRow);
-        if (data !== undefined && !jsonContains(job.data, data)) continue;
+        if (!jsonContains(job.data, data)) continue;
+        total++;
 
-        const jobWithState = this.withState(job, now);
-
-        const matchIndex = total++;
-        if (matchIndex >= skip && jobsWithState.length < limit) {
-          jobsWithState.push(jobWithState);
+        if (capacity === 0) continue;
+        let low = 0;
+        let high = best.length;
+        while (low < high) {
+          const mid = (low + high) >>> 1;
+          if (compare(job, best[mid]) < 0) high = mid;
+          else low = mid + 1;
+        }
+        if (low < capacity) {
+          best.splice(low, 0, job);
+          if (best.length > capacity) best.pop();
         }
       }
 
-      offset += result.rows.length;
+      lastId = String(result.rows[result.rows.length - 1].id);
       if (result.rows.length < QUERY_PAGE_SIZE) break;
     }
 
-    return { jobs: jobsWithState, total };
+    return { jobs: best.slice(skip, skip + limit).map((job) => this.withState(job, now)), total };
+  }
+
+  private createJobComparator(sort?: JobsSort): (a: JobParameters, b: JobParameters) => number {
+    const fields: Array<{ value: (job: JobParameters) => unknown; direction: SortDirection; nullsLast: boolean }> = [];
+    const push = (
+      value: (job: JobParameters) => unknown,
+      direction: SortDirection | undefined,
+      nullsLast = true
+    ): void => {
+      if (direction === undefined) return;
+      fields.push({ value, direction, nullsLast });
+    };
+
+    push((job) => job.nextRunAt, sort?.nextRunAt);
+    push((job) => job.lastRunAt, sort?.lastRunAt);
+    push((job) => job.lastFinishedAt, sort?.lastFinishedAt);
+    push((job) => job.priority, sort?.priority, false);
+    push((job) => job.name, sort?.name, false);
+    if (sort?.data !== undefined) push((job) => dataSortValue(job.data), sort.data);
+
+    if (fields.length === 0) {
+      push((job) => job.nextRunAt, this.sort.nextRunAt ?? 'asc');
+      push((job) => job.priority, this.sort.priority ?? 'desc', false);
+    }
+
+    return (a, b) => {
+      for (const field of fields) {
+        const result = compareSortValues(field.value(a), field.value(b), field.direction, field.nullsLast);
+        if (result !== 0) return result;
+      }
+      return compareSortValues(String(a._id), String(b._id), 'asc', false);
+    };
   }
 
   private toOrderByClause(sort?: JobsSort): string {

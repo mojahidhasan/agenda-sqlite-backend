@@ -7,7 +7,13 @@ interface MetaBudget {
   remaining: number;
 }
 const SENSITIVE_KEY_PATTERN =
-  /(?:[Pp]assword|PASSWORD|[Pp]asswd|PASSWD|[Pp]wd|PWD|[Ss]ecret|SECRET|[Tt]oken|TOKEN|[Aa]pi[_-]?[Kk]ey|API[_-]?KEY|APIKey|[Aa]uthorization|AUTHORIZATION|[Cc]redential|CREDENTIAL|[Aa]uth(?:[Ee]ntication|[_-]?(?:[Tt]oken|[Hh]eader))?|AUTH(?:ENTICATION|[_-]?(?:TOKEN|HEADER))?)(?:$|[A-Z0-9_-])/;
+  /(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|authorization|credential|auth(?:entication|[_-]?(?:token|header)|$))(?:s?(?:$|[_-]|\d))/;
+
+function isSensitiveKey(key: string): boolean {
+  // A camelCase boundary is a separator too, so tokenValue matches like token_value.
+  const camelSplit = key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+  return SENSITIVE_KEY_PATTERN.test(key.toLowerCase()) || SENSITIVE_KEY_PATTERN.test(camelSplit);
+}
 
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/(\bBearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]'],
@@ -31,6 +37,18 @@ export function sanitizeText(value: string | undefined, maxLength = MAX_TEXT_LEN
   if (value === undefined) return undefined;
   const redacted = redactSecrets(value);
   return redacted.length > maxLength ? `${redacted.slice(0, maxLength)}…` : redacted;
+}
+
+function head<T>(items: Iterable<T>, limit: number): T[] {
+  const result: T[] = [];
+  const iterator = items[Symbol.iterator]();
+  while (result.length < limit) {
+    const next = iterator.next();
+    if (next.done) break;
+    result.push(next.value);
+  }
+  iterator.return?.();
+  return result;
 }
 
 function spend(text: string, budget: MetaBudget): string {
@@ -68,11 +86,29 @@ export function redactMeta(value: unknown, depth = 0, budget: MetaBudget = { rem
     return value;
   }
   if (value instanceof Date) return spend(value.toISOString(), budget);
+  if (value instanceof Error) return redactMeta({ name: value.name, message: value.message }, depth, budget);
+  if (value instanceof Map) {
+    const entries = head(value.entries(), MAX_META_ITEMS + 1);
+    const result: unknown[] = entries
+      .slice(0, MAX_META_ITEMS)
+      .map(([key, item]) => [
+        redactMeta(key, depth + 1, budget),
+        typeof key === 'string' && isSensitiveKey(key)
+          ? spend('[REDACTED]', budget)
+          : redactMeta(item, depth + 1, budget),
+      ]);
+    if (entries.length > MAX_META_ITEMS && budget.remaining >= 11) {
+      result.push('[Truncated]');
+      budget.remaining -= 11;
+    }
+    return result;
+  }
+  if (value instanceof Set) return redactMeta(head(value, MAX_META_ITEMS + 1), depth, budget);
 
   const entries = Object.entries(value);
   const result: Record<string, unknown> = {};
   for (const [key, item] of entries.slice(0, MAX_META_ITEMS)) {
-    result[key] = SENSITIVE_KEY_PATTERN.test(key) ? spend('[REDACTED]', budget) : redactMeta(item, depth + 1, budget);
+    result[key] = isSensitiveKey(key) ? spend('[REDACTED]', budget) : redactMeta(item, depth + 1, budget);
   }
   if (entries.length > MAX_META_ITEMS && budget.remaining >= 4) {
     result.__truncated__ = true;

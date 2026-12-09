@@ -65,6 +65,85 @@ describe('redactMeta', () => {
     });
   });
 
+  it('redacts every casing of a sensitive key', () => {
+    expect(redactMeta({ Token: 'a', TOKEN: 'b', tOkEn: 'c', author: 'keep' })).toEqual({
+      Token: '[REDACTED]',
+      TOKEN: '[REDACTED]',
+      tOkEn: '[REDACTED]',
+      author: 'keep',
+    });
+  });
+
+  it('keeps Map, Set and Error metadata', () => {
+    const result = redactMeta({
+      map: new Map([['k', 'v']]),
+      set: new Set([1]),
+      err: new Error('boom token=abc'),
+    }) as Record<string, unknown>;
+    expect(result.map).toEqual([['k', 'v']]);
+    expect(result.set).toEqual([1]);
+    expect(result.err).toEqual({ name: 'Error', message: 'boom token=[REDACTED]' });
+  });
+
+  it('keeps harmless words that start with a sensitive stem', () => {
+    expect(
+      redactMeta({ authors: 'keep', auth0: 'keep', auth0Domain: 'keep', authentic: 'keep', secretary: 'keep' })
+    ).toEqual({ authors: 'keep', auth0: 'keep', auth0Domain: 'keep', authentic: 'keep', secretary: 'keep' });
+    expect(redactMeta({ Auth: 'x' })).toEqual({ Auth: '[REDACTED]' });
+  });
+
+  it('redacts values under sensitive Map keys', () => {
+    expect(
+      redactMeta(
+        new Map([
+          ['password', 'hunter2'],
+          ['safe', 'visible'],
+        ])
+      )
+    ).toEqual([
+      ['password', '[REDACTED]'],
+      ['safe', 'visible'],
+    ]);
+  });
+
+  it('pulls Map and Set metadata lazily', () => {
+    class CountingMap<K, V> extends Map<K, V> {
+      pulled = 0;
+      *entries(): IterableIterator<[K, V]> {
+        for (const entry of super.entries()) {
+          this.pulled++;
+          yield entry;
+        }
+      }
+    }
+    class CountingSet<T> extends Set<T> {
+      pulled = 0;
+      *[Symbol.iterator](): IterableIterator<T> {
+        for (const item of super[Symbol.iterator]()) {
+          this.pulled++;
+          yield item;
+        }
+      }
+    }
+    const map = new CountingMap<string, number>(Array.from({ length: 1000 }, (_, index) => [`k${index}`, index]));
+    const set = new CountingSet<number>(Array.from({ length: 1000 }, (_, index) => index));
+
+    redactMeta({ map, set });
+
+    expect(map.pulled).toBeLessThanOrEqual(101);
+    expect(set.pulled).toBeLessThanOrEqual(101);
+  });
+
+  it('redacts plural sensitive keys', () => {
+    expect(redactMeta({ TOKENS: 'a', SECRETS: 'b', CREDENTIALS: 'c', PASSWORDS: 'd', API_KEYS: 'e' })).toEqual({
+      TOKENS: '[REDACTED]',
+      SECRETS: '[REDACTED]',
+      CREDENTIALS: '[REDACTED]',
+      PASSWORDS: '[REDACTED]',
+      API_KEYS: '[REDACTED]',
+    });
+  });
+
   it('redacts secrets in compound key names', () => {
     expect(sanitizeText('DB_PASSWORD=hunter2 db_password=abc')).toBe('DB_PASSWORD=[REDACTED] db_password=[REDACTED]');
     expect(sanitizeText('mytoken=keep')).toBe('mytoken=keep');

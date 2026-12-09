@@ -133,7 +133,7 @@ How to add a decision: append the next number, date it, and mark any record it r
 
 **Alternatives considered:** Keeping the default on and only fixing the bugs (idle fleets keep paying remote read costs for a capability most single-process apps do not use). A `debug`-namespace log instead of `console.warn` (invisible unless the user already enabled Agenda debug logging — the warning exists precisely for people who did not). An opt-out flag for the warning (more config surface for a once-per-process message).
 
-**Consequences:** Breaking change for anyone relying on default cross-process wakeups — they must set `disableNotifications: false`; everyone else silently falls back to Agenda polling. The polling costs are now paid only by users who opted in knowingly, and the warning makes the trade-off visible at startup instead of in a surprise Turso bill. Concretely, one idle process at the 5 s backoff cap still issues about 518k poll queries a month (roughly 0.5M rows read by Turso's minimum-one-read-per-query rule), and 20 idle workers about 10M, against Turso Free's 500M monthly rows read; exceeding a quota yields `BLOCKED`, not a bill, so the failure mode is an outage of the whole queue, not just notifications. README's "What enabling notifications costs" section carries the full table.
+**Consequences:** Breaking change for anyone relying on default cross-process wakeups — they must set `disableNotifications: false`; everyone else silently falls back to Agenda polling. The polling costs are now paid only by users who opted in knowingly, and the warning makes the trade-off visible at startup instead of in a surprise Turso bill.
 
 ## ADR-012: Audit corrections to save/query semantics
 

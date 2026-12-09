@@ -262,29 +262,13 @@ const backend = new SQLiteBackend({
 
 ### What enabling notifications costs (especially on Turso)
 
-SQLite has no native `LISTEN/NOTIFY`, so the built-in channel is a polling loop. Once it connects, every process does this, forever:
-
-1. One `SELECT … WHERE channel = ? AND id > ? LIMIT batch` poll per interval (250 ms by default, backing off to 5 s when idle). Each poll reads at least the rows it returns, and Turso counts a minimum of one row read per query.
-2. One retention `DELETE` per cleanup interval (default once a minute per process), which reads and writes rows.
-
-Turso bills **rows read**, and a row read is a row _scanned_, not returned. Rough monthly numbers for one process:
-
-| Situation                   | Polls per process   | Approx rows read per month, per process |
-| --------------------------- | ------------------- | --------------------------------------- |
-| Idle                        | ~518k (5 s backoff) | ~0.5M                                   |
-| Busy poll (fixed 250 ms)    | ~10.4M              | ~10.4M                                  |
-| Each delivered notification | 1 per row           | at least 1 per row                      |
-
-Multiply by the number of connected processes: 20 idle workers are ~10M rows read per month before any job runs, and every delivered notification adds more. The Free plan includes 500M rows read and 10M rows written per month; when a quota is exceeded Turso returns `BLOCKED` and the databases stop serving queries, which takes the job queue down with the notification cost. Paid plans have overages disabled by default, so they block too unless you enable overage billing.
+> **Warning:** SQLite has no native `LISTEN/NOTIFY`, so the built-in channel is a polling loop. Once it connects, every process keeps polling the notifications table (250 ms by default, backing off to 5 s when idle) and periodically deletes expired rows. On Turso every poll and delete counts against your plan's read and write usage, multiplied by the number of connected processes. Leave notifications off unless you need cross-process wakeups: Agenda's own scan already runs jobs, the channel only makes wakeups faster. On a local SQLite file this is cheap; on remote Turso/libsql it is not.
 
 Also note:
 
-- The option `notificationRetentionMs: 0` stops the deletes but not the polls, and the outbox then grows forever.
-- If no process is connected, nothing is written or read, but published rows wait until someone connects.
-- On a local SQLite file the same polling costs almost nothing (local reads, a wakeup every few seconds); the concern is remote Turso/libsql.
-- Agenda's own job scan (every 5 s by default) already wakes workers without the channel; the channel only makes wakeups faster. If you do not need sub-5-second cross-process wakeups, leave it off.
-
-Never expose a Turso database or auth token to end users: a poll loop you did not configure is still a read quota someone pays for (trusted callers only, see [Security](#security)).
+- `notificationRetentionMs: 0` stops the deletes but not the polls, and the outbox then grows forever.
+- If no process is connected, nothing is read, but published rows wait until someone connects.
+- Never expose a Turso database or auth token to end users: a poll loop you did not configure still costs someone reads (trusted callers only, see [Security](#security)).
 
 ### Disable notifications
 

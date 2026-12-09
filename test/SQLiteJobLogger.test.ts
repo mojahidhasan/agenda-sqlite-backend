@@ -336,4 +336,23 @@ describe('SQLiteJobLogger', () => {
     expect(result.total).toBe(1);
     expect(result.entries[0].jobName).toBe('new');
   });
+
+  it('does not fail log when retention cleanup fails', async () => {
+    const base = sqlite.client;
+    const wrapped = {
+      execute: async (statement: { sql: string } | string) => {
+        const sql = typeof statement === 'string' ? statement : statement.sql;
+        if (sql.trim().toUpperCase().startsWith('DELETE')) throw new Error('SQLITE_BUSY: database is locked');
+        return base.execute(statement as never);
+      },
+    } as unknown as Client;
+    const retaining = new SQLiteJobLogger({ client: wrapped, retentionMs: 1, cleanupIntervalMs: 0 });
+
+    await expect(
+      retaining.log({ timestamp: new Date(), level: 'info', event: 'start', jobName: 'a', message: 'm' })
+    ).resolves.toBeUndefined();
+
+    const isolated = new SQLiteJobLogger({ client: base, ensureSchema: false });
+    expect((await isolated.getLogs()).total).toBe(1);
+  });
 });

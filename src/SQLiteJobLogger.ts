@@ -77,7 +77,11 @@ export class SQLiteJobLogger implements JobLogger {
       ],
     });
 
-    await this.cleanupExpired();
+    try {
+      await this.cleanupExpired();
+    } catch {
+      // Best-effort maintenance: the entry is written, and the next interval retries.
+    }
   }
 
   private async cleanupExpired(): Promise<void> {

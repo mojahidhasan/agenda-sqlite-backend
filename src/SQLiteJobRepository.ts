@@ -24,6 +24,7 @@ import {
   getMigrationSQL,
   getUpdateTimestampTriggerSQL,
 } from './schema.js';
+import { isRecord, num, parseJson } from './internal.js';
 import type { SQLiteExecutor, SQLiteJobRepositoryConfig, SQLiteJobRow, SQLiteSort } from './types.js';
 
 const log = debug('agenda:sqlite:repository');
@@ -59,9 +60,10 @@ const UNIQUE_QUERYABLE_COLUMNS = new Set<string>([
   'updated_at',
 ]);
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
+const JOB_INSERT_COLUMNS =
+  'id, name, priority, next_run_at, type, repeat_timezone, repeat_interval, data, repeat_at, ' +
+  'disabled, fork, last_modified_by, start_date, end_date, skip_days, fail_reason, fail_count, failed_at, ' +
+  'locked_at, last_run_at, last_finished_at, progress, debounce_started_at, created_at, updated_at';
 
 function jsonEqual(a: unknown, b: unknown): boolean {
   if (a === b) return true;
@@ -90,31 +92,6 @@ function jsonContains(target: unknown, filter: unknown): boolean {
   return Object.entries(filter).every(
     ([key, value]) => Object.prototype.hasOwnProperty.call(target, key) && jsonContains(target[key], value)
   );
-}
-
-function parseJson(value: string | null, context?: string): unknown {
-  if (value === null) return null;
-  try {
-    return JSON.parse(value);
-  } catch (error) {
-    if (context) {
-      throw new Error(`Invalid stored JSON in ${context}: ${error instanceof Error ? error.message : String(error)}`, {
-        cause: error,
-      });
-    }
-    return null;
-  }
-}
-
-function num(value: unknown): number | null {
-  if (value === null || value === undefined) return null;
-  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
-  if (typeof value === 'bigint') return Number(value);
-  if (typeof value === 'string' && value.trim() !== '') {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-  return null;
 }
 
 function bool(value: unknown): boolean {
@@ -624,7 +601,7 @@ export class SQLiteJobRepository implements JobRepository {
   async lockJob(job: JobParameters, options: JobRepositoryOptions | undefined): Promise<JobParameters | undefined> {
     if (!job._id) return undefined;
 
-    const orderBy = this.schedulerOrderBy();
+    const orderBy = this.defaultOrderBy();
     const nextRunAt = toMs(job.nextRunAt);
     const result = await exec(
       this.client,
@@ -667,7 +644,7 @@ export class SQLiteJobRepository implements JobRepository {
     const lockTime = (now ?? new Date()).getTime();
     const nextScanMs = nextScanAt.getTime();
     const lockDeadlineMs = lockDeadline.getTime();
-    const orderBy = this.schedulerOrderBy();
+    const orderBy = this.defaultOrderBy();
     const runnable = '(locked_at IS NULL AND next_run_at IS NOT NULL AND next_run_at <= ?) OR locked_at <= ?';
 
     const result = await exec(
@@ -699,10 +676,6 @@ export class SQLiteJobRepository implements JobRepository {
 
     if (result.rows.length === 0) return undefined;
     return this.rowToJob(result.rows[0] as unknown as SQLiteJobRow);
-  }
-
-  private schedulerOrderBy(): string {
-    return this.defaultOrderBy();
   }
 
   async saveJob<DATA = unknown>(
@@ -779,6 +752,44 @@ export class SQLiteJobRepository implements JobRepository {
     return result.rows[0] as unknown as SQLiteJobRow | undefined;
   }
 
+  // Values in JOB_INSERT_COLUMNS order, shared by every insert path.
+  private jobInsertValues<DATA>(
+    props: Omit<JobParameters<DATA>, '_id' | 'unique' | 'uniqueOpts'>,
+    id: string,
+    now: number,
+    nextRunAt: number | null,
+    debounceStartedAt: number | null,
+    lastModifiedBy: string | null
+  ): InValue[] {
+    return [
+      id,
+      props.name,
+      props.priority,
+      nextRunAt,
+      props.type,
+      props.repeatTimezone ?? null,
+      props.repeatInterval ?? null,
+      JSON.stringify(props.data ?? null),
+      props.repeatAt ?? null,
+      props.disabled ? 1 : 0,
+      props.fork ? 1 : 0,
+      lastModifiedBy,
+      toMs(props.startDate),
+      toMs(props.endDate),
+      props.skipDays ? JSON.stringify(props.skipDays) : null,
+      props.failReason ?? null,
+      props.failCount ?? null,
+      toMs(props.failedAt),
+      toMs(props.lockedAt),
+      toMs(props.lastRunAt),
+      toMs(props.lastFinishedAt),
+      props.progress ?? null,
+      debounceStartedAt,
+      now,
+      now,
+    ];
+  }
+
   private async saveSingle<DATA>(
     executor: SQLiteExecutor,
     props: Omit<JobParameters<DATA>, '_id' | 'unique' | 'uniqueOpts'>,
@@ -791,14 +802,17 @@ export class SQLiteJobRepository implements JobRepository {
       ? `COALESCE(${this.table}.next_run_at, excluded.next_run_at)`
       : 'excluded.next_run_at';
 
+    const values = this.jobInsertValues(
+      props,
+      randomUUID(),
+      now,
+      toMs(props.nextRunAt),
+      toMs(props.debounceStartedAt),
+      lastModifiedBy
+    );
     const result = await exec(
       executor,
-      `INSERT INTO ${this.table} (
-         id, name, priority, next_run_at, type, repeat_timezone, repeat_interval, data, repeat_at,
-         disabled, fork, last_modified_by, start_date, end_date, skip_days, fail_reason, fail_count, failed_at,
-         locked_at, last_run_at, last_finished_at, progress, debounce_started_at,
-         created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO ${this.table} (${JOB_INSERT_COLUMNS}) VALUES (${values.map(() => '?').join(', ')})
        ON CONFLICT(name) WHERE type = 'single'
        DO UPDATE SET
          priority = excluded.priority,
@@ -824,31 +838,7 @@ export class SQLiteJobRepository implements JobRepository {
          updated_at = excluded.updated_at
        RETURNING *`,
       [
-        randomUUID(),
-        props.name,
-        props.priority,
-        toMs(props.nextRunAt),
-        'single',
-        props.repeatTimezone ?? null,
-        props.repeatInterval ?? null,
-        JSON.stringify(props.data ?? null),
-        props.repeatAt ?? null,
-        props.disabled ? 1 : 0,
-        props.fork ? 1 : 0,
-        lastModifiedBy,
-        toMs(props.startDate),
-        toMs(props.endDate),
-        props.skipDays ? JSON.stringify(props.skipDays) : null,
-        props.failReason ?? null,
-        props.failCount ?? null,
-        toMs(props.failedAt),
-        toMs(props.lockedAt),
-        toMs(props.lastRunAt),
-        toMs(props.lastFinishedAt),
-        props.progress ?? null,
-        toMs(props.debounceStartedAt),
-        now,
-        now,
+        ...values,
         props.disabled === undefined ? null : props.disabled ? 1 : 0,
         props.fork === undefined ? null : props.fork ? 1 : 0,
       ]
@@ -863,43 +853,18 @@ export class SQLiteJobRepository implements JobRepository {
     lastModifiedBy: string | null
   ): Promise<SQLiteJobRow> {
     const now = Date.now();
-    const id = randomUUID();
+    const values = this.jobInsertValues(
+      props,
+      randomUUID(),
+      now,
+      toMs(props.nextRunAt),
+      toMs(props.debounceStartedAt),
+      lastModifiedBy
+    );
     const result = await exec(
       executor,
-      `INSERT INTO ${this.table} (
-         id, name, priority, next_run_at, type, repeat_timezone, repeat_interval, data, repeat_at,
-         disabled, fork, last_modified_by, start_date, end_date, skip_days, fail_reason, fail_count, failed_at,
-         locked_at, last_run_at, last_finished_at, progress, debounce_started_at,
-         created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       RETURNING *`,
-      [
-        id,
-        props.name,
-        props.priority,
-        toMs(props.nextRunAt),
-        props.type,
-        props.repeatTimezone ?? null,
-        props.repeatInterval ?? null,
-        JSON.stringify(props.data ?? null),
-        props.repeatAt ?? null,
-        props.disabled ? 1 : 0,
-        props.fork ? 1 : 0,
-        lastModifiedBy,
-        toMs(props.startDate),
-        toMs(props.endDate),
-        props.skipDays ? JSON.stringify(props.skipDays) : null,
-        props.failReason ?? null,
-        props.failCount ?? null,
-        toMs(props.failedAt),
-        toMs(props.lockedAt),
-        toMs(props.lastRunAt),
-        toMs(props.lastFinishedAt),
-        props.progress ?? null,
-        toMs(props.debounceStartedAt),
-        now,
-        now,
-      ]
+      `INSERT INTO ${this.table} (${JOB_INSERT_COLUMNS}) VALUES (${values.map(() => '?').join(', ')}) RETURNING *`,
+      values
     );
 
     return result.rows[0] as unknown as SQLiteJobRow;
@@ -1085,41 +1050,11 @@ export class SQLiteJobRepository implements JobRepository {
       }
     }
 
+    const values = this.jobInsertValues(props, randomUUID(), now, nextRunAt, debounceStartedAt, lastModifiedBy);
     const result = await exec(
       executor,
-      `INSERT INTO ${this.table} (
-         id, name, priority, next_run_at, type, repeat_timezone, repeat_interval, data, repeat_at,
-         disabled, fork, locked_at, last_run_at, last_finished_at, last_modified_by, debounce_started_at,
-         start_date, end_date, skip_days, fail_reason, fail_count, failed_at, progress, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       RETURNING *`,
-      [
-        randomUUID(),
-        props.name,
-        props.priority,
-        nextRunAt,
-        props.type,
-        props.repeatTimezone ?? null,
-        props.repeatInterval ?? null,
-        JSON.stringify(props.data ?? null),
-        props.repeatAt ?? null,
-        props.disabled ? 1 : 0,
-        props.fork ? 1 : 0,
-        toMs(props.lockedAt),
-        toMs(props.lastRunAt),
-        toMs(props.lastFinishedAt),
-        lastModifiedBy,
-        debounceStartedAt,
-        toMs(props.startDate),
-        toMs(props.endDate),
-        props.skipDays ? JSON.stringify(props.skipDays) : null,
-        props.failReason ?? null,
-        props.failCount ?? null,
-        toMs(props.failedAt),
-        props.progress ?? null,
-        now,
-        now,
-      ]
+      `INSERT INTO ${this.table} (${JOB_INSERT_COLUMNS}) VALUES (${values.map(() => '?').join(', ')}) RETURNING *`,
+      values
     );
 
     return result.rows[0] as unknown as SQLiteJobRow;

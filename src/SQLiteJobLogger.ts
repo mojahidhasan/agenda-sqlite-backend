@@ -1,36 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type { Client, InValue } from '@libsql/client';
 import type { JobLogEntry, JobLogEvent, JobLogQuery, JobLogQueryResult, JobLogger, LogLevel } from 'agenda';
+import { num, parseJson } from './internal.js';
 import { redactMeta, sanitizeText } from './redact.js';
 import { assertTableName, getCreateLogsIndexesSQL, getCreateLogsTableSQL } from './schema.js';
 import type { SQLiteJobLoggerConfig, SQLiteLogRow } from './types.js';
 
 const MAX_LOG_LIMIT = 1000;
-
-function num(value: unknown): number | null {
-  if (value === null || value === undefined) return null;
-  if (typeof value === 'number') return value;
-  if (typeof value === 'bigint') return Number(value);
-  if (typeof value === 'string' && value.trim() !== '') {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-  return null;
-}
-
-function parseJson(value: string | null, context?: string): unknown {
-  if (value === null) return undefined;
-  try {
-    return JSON.parse(value);
-  } catch (error) {
-    if (context) {
-      throw new Error(`Invalid stored JSON in ${context}: ${error instanceof Error ? error.message : String(error)}`, {
-        cause: error,
-      });
-    }
-    return undefined;
-  }
-}
 
 export class SQLiteJobLogger implements JobLogger {
   private client?: Client;
@@ -226,7 +202,7 @@ export class SQLiteJobLogger implements JobLogger {
       retryDelay: num(row.retry_delay) ?? undefined,
       retryAttempt: num(row.retry_attempt) ?? undefined,
       agendaName: row.agenda_name ?? undefined,
-      meta: parseJson(row.meta, `meta of log ${row.id}`) as Record<string, unknown> | undefined,
+      meta: parseJson(row.meta, `meta of log ${row.id}`, undefined) as Record<string, unknown> | undefined,
     };
   }
 }

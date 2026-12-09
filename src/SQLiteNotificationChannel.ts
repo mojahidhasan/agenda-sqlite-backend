@@ -1,6 +1,7 @@
 import type { Client } from '@libsql/client';
 import { BaseNotificationChannel, toJobId } from 'agenda';
 import type { JobId, JobNotification, JobStateNotification } from 'agenda';
+import { isRecord, num } from './internal.js';
 import { sanitizeText } from './redact.js';
 import { assertTableName, getCreateNotificationIndexesSQL, getCreateNotificationTableSQL } from './schema.js';
 import type { SQLiteNotificationChannelConfig, SQLiteNotificationRow } from './types.js';
@@ -19,10 +20,6 @@ const STATE_TYPES = new Set<JobStateNotification['type']>([
   'complete',
   'retry',
 ]);
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function requireString(data: Record<string, unknown>, key: string): string {
   const value = data[key];
@@ -55,16 +52,6 @@ function optionalNumber(data: Record<string, unknown>, key: string): number | un
   if (value === undefined || value === null) return undefined;
   if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error(`Invalid notification payload: ${key}`);
   return value;
-}
-
-function num(value: unknown): number {
-  if (typeof value === 'number') return value;
-  if (typeof value === 'bigint') return Number(value);
-  if (typeof value === 'string' && value.trim() !== '') {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : 0;
-  }
-  return 0;
 }
 
 export class SQLiteNotificationChannel extends BaseNotificationChannel {
@@ -174,7 +161,7 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
   private async currentMaxId(): Promise<number> {
     if (!this.client) return 0;
     const result = await this.client.execute(`SELECT COALESCE(MAX(id),0) as id FROM ${this.table}`);
-    return num(result.rows[0]?.id);
+    return num(result.rows[0]?.id) ?? 0;
   }
 
   private startPolling(): void {
@@ -228,7 +215,7 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
                 : undefined;
         } catch (error) {
           this.emit('error', error instanceof Error ? error : new Error(String(error)));
-          this.cursor = num(row.id);
+          this.cursor = num(row.id) ?? 0;
           continue;
         }
 
@@ -247,7 +234,7 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
           this.off('error', countHandlerError);
         }
         if (handlerErrors > 0) {
-          const rowId = num(row.id);
+          const rowId = num(row.id) ?? 0;
           if (rowId === this.failedRowId) {
             this.failedAttempts += 1;
           } else {
@@ -264,7 +251,7 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
         }
         this.failedRowId = -1;
         this.failedAttempts = 0;
-        this.cursor = num(row.id);
+        this.cursor = num(row.id) ?? 0;
       }
 
       try {

@@ -377,6 +377,14 @@ describe('SQLiteJobRepository', () => {
     expect([first, second].filter(Boolean)).toHaveLength(1);
   });
 
+  it('getNextJobToRun allows exactly one winner under concurrency', async () => {
+    await repository.saveJob(makeJob({ name: 'race', nextRunAt: new Date(Date.now() - 1000) }), undefined);
+    const results = await Promise.all(
+      Array.from({ length: 5 }, () => repository.getNextJobToRun('race', new Date(), new Date(0), undefined, undefined))
+    );
+    expect(results.filter(Boolean)).toHaveLength(1);
+  });
+
   it('getNextJobToRun recovers stale locks and ignores disabled/unknown names', async () => {
     const due = await repository.saveJob(makeJob({ name: 'job', nextRunAt: new Date(Date.now() - 1000) }), undefined);
     const disabled = await repository.saveJob(

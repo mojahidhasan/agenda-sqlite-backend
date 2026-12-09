@@ -287,8 +287,9 @@ export class SQLiteJobRepository implements JobRepository {
     const { name, names, state, id, ids, search, data, includeDisabled = true, sort } = options;
 
     const skip = Number.isFinite(options.skip) ? Math.max(0, Math.trunc(options.skip!)) : 0;
-    const requestedLimit = Number.isFinite(options.limit) ? Math.trunc(options.limit!) : 0;
-    const limit = requestedLimit > 0 ? Math.min(requestedLimit, this.maxQueryLimit) : this.maxQueryLimit;
+    const limit = Number.isFinite(options.limit)
+      ? Math.min(Math.max(0, Math.trunc(options.limit!)), this.maxQueryLimit)
+      : this.maxQueryLimit;
 
     const conditions: string[] = [];
     const params: InValue[] = [];
@@ -316,6 +317,14 @@ export class SQLiteJobRepository implements JobRepository {
         state === undefined
           ? `${this.table} ${where}`
           : `(SELECT *, ${this.stateCaseSql()} AS _state FROM ${this.table} ${where}) WHERE _state = ?`;
+      if (limit === 0) {
+        const count = await exec(this.client, `SELECT COUNT(*) AS total FROM ${fromSql}`, [
+          ...stateParams,
+          ...params,
+          ...stateValue,
+        ]);
+        return { jobs: [], total: num(count.rows[0]?.total) ?? 0 };
+      }
       const page = await exec(
         this.client,
         `SELECT *, COUNT(*) OVER () AS total FROM ${fromSql} ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
@@ -341,7 +350,7 @@ export class SQLiteJobRepository implements JobRepository {
     const compare = this.createJobComparator(sort);
     // shortcut: buffers up to skip + limit whole rows, so a deep skip costs memory proportional
     // to skip; keep only sort keys and re-read the final page by id if that becomes a problem.
-    const capacity = skip + limit;
+    const capacity = limit === 0 ? 0 : skip + limit;
     const best: JobParameters[] = [];
     let total = 0;
     let lastId: string | undefined;

@@ -35,8 +35,9 @@ export function redactSecrets(value: string): string {
 
 export function sanitizeText(value: string | undefined, maxLength = MAX_TEXT_LENGTH): string | undefined {
   if (value === undefined) return undefined;
+  if (maxLength <= 0) return '';
   const redacted = redactSecrets(value);
-  return redacted.length > maxLength ? `${redacted.slice(0, maxLength)}…` : redacted;
+  return redacted.length > maxLength ? `${redacted.slice(0, maxLength - 1)}…` : redacted;
 }
 
 function head<T>(items: Iterable<T>, limit: number): T[] {

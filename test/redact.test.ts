@@ -152,4 +152,10 @@ describe('redactMeta', () => {
   it('redacts secrets in JSON-shaped text', () => {
     expect(sanitizeText('{"password":"hunter2","apiKey":"xyz"}')).toBe('{"password":[REDACTED],"apiKey":[REDACTED]}');
   });
+
+  it('never exceeds the text cap', () => {
+    expect(sanitizeText('x'.repeat(20000))!.length).toBe(10000);
+    expect(sanitizeText('x', 0)).toBe('');
+    expect(sanitizeText('xx', 1)).toHaveLength(1);
+  });
 });

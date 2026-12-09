@@ -128,6 +128,16 @@ describe('SQLiteJobRepository', () => {
     expect(result.jobs).toHaveLength(2);
   });
 
+  it('returns no jobs for non-positive limits but keeps the total', async () => {
+    await repository.saveJob(makeJob({ name: 'lim' }), undefined);
+    expect(await repository.queryJobs({ name: 'lim', limit: 0 })).toEqual({ jobs: [], total: 1 });
+    expect(await repository.queryJobs({ name: 'lim', limit: -5 })).toEqual({ jobs: [], total: 1 });
+
+    await repository.saveJob(makeJob({ name: 'lim', data: { tag: 'x' } }), undefined);
+    await repository.saveJob(makeJob({ name: 'lim', data: { tag: 'x' } }), undefined);
+    expect(await repository.queryJobs({ name: 'lim', data: { tag: 'x' }, limit: 0 })).toEqual({ jobs: [], total: 2 });
+  });
+
   it('scans data filters once without offset re-reads', async () => {
     for (let index = 0; index < 1200; index++) {
       await repository.saveJob(

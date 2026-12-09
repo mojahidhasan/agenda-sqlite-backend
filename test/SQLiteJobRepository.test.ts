@@ -377,6 +377,15 @@ describe('SQLiteJobRepository', () => {
     expect((await repository.getJobById(again._id!.toString()))!.lockedAt).toBeUndefined();
   });
 
+  it('unlocks a job with null nextRunAt', async () => {
+    const saved = await repository.saveJob(
+      makeJob({ name: 'unlock-null', nextRunAt: null, lockedAt: new Date() }),
+      undefined
+    );
+    await repository.unlockJob(saved);
+    expect((await repository.getJobById(saved._id!.toString()))!.lockedAt).toBeUndefined();
+  });
+
   it('saveJobState throws when row is missing', async () => {
     await expect(
       repository.saveJobState(

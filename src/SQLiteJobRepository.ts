@@ -651,11 +651,10 @@ export class SQLiteJobRepository implements JobRepository {
 
   async unlockJob(job: JobParameters): Promise<void> {
     if (!job._id) return;
-    await exec(
-      this.client,
-      `UPDATE ${this.table} SET locked_at = NULL, updated_at = ? WHERE id = ? AND next_run_at IS NOT NULL`,
-      [Date.now(), job._id.toString()]
-    );
+    await exec(this.client, `UPDATE ${this.table} SET locked_at = NULL, updated_at = ? WHERE id = ?`, [
+      Date.now(),
+      job._id.toString(),
+    ]);
   }
 
   async unlockJobs(jobIds: (JobId | string)[]): Promise<void> {

@@ -626,6 +626,14 @@ describe('SQLiteJobRepository', () => {
     expect(combined.jobs.map((j) => j.name)).toEqual(['q1']);
   });
 
+  it('does not treat an empty repeat interval as repeating', async () => {
+    await repository.saveJob(makeJob({ name: 'empty-repeat', repeatInterval: '' }), undefined);
+
+    const repeating = await repository.queryJobs({ state: 'repeating' });
+    expect(repeating.jobs.map((job) => job.name)).not.toContain('empty-repeat');
+    expect((await repository.getJobsOverview()).find((item) => item.name === 'empty-repeat')!.repeating).toBe(0);
+  });
+
   it('throws on corrupt stored job data', async () => {
     const saved = await repository.saveJob(makeJob({ name: 'corrupt' }), undefined);
     await sqlite.client.execute({

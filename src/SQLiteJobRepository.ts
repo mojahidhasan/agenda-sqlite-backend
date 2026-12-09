@@ -380,7 +380,7 @@ export class SQLiteJobRepository implements JobRepository {
     return `CASE WHEN disabled = 1 THEN 'paused'
       WHEN locked_at IS NOT NULL THEN 'running'
       WHEN failed_at IS NOT NULL AND (last_finished_at IS NULL OR failed_at >= last_finished_at) THEN 'failed'
-      WHEN repeat_interval IS NOT NULL THEN 'repeating'
+      WHEN repeat_interval IS NOT NULL AND repeat_interval <> '' THEN 'repeating'
       WHEN next_run_at IS NOT NULL AND next_run_at > ? THEN 'scheduled'
       WHEN next_run_at IS NOT NULL THEN 'queued'
       ELSE 'completed' END`;

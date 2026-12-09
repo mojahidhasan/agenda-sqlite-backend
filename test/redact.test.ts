@@ -57,6 +57,14 @@ describe('redactMeta', () => {
     });
   });
 
+  it('redacts the APIKey capitalization variant', () => {
+    expect(redactMeta({ APIKey: 'x', apiKey: 'y', ApiKey: 'z' })).toEqual({
+      APIKey: '[REDACTED]',
+      apiKey: '[REDACTED]',
+      ApiKey: '[REDACTED]',
+    });
+  });
+
   it('redacts secrets in compound key names', () => {
     expect(sanitizeText('DB_PASSWORD=hunter2 db_password=abc')).toBe('DB_PASSWORD=[REDACTED] db_password=[REDACTED]');
     expect(sanitizeText('mytoken=keep')).toBe('mytoken=keep');

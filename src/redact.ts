@@ -7,7 +7,7 @@ interface MetaBudget {
   remaining: number;
 }
 const SENSITIVE_KEY_PATTERN =
-  /(?:[Pp]assword|PASSWORD|[Pp]asswd|PASSWD|[Pp]wd|PWD|[Ss]ecret|SECRET|[Tt]oken|TOKEN|[Aa]pi[_-]?[Kk]ey|API[_-]?KEY|[Aa]uthorization|AUTHORIZATION|[Cc]redential|CREDENTIAL|[Aa]uth(?:[Ee]ntication|[_-]?(?:[Tt]oken|[Hh]eader))?|AUTH(?:ENTICATION|[_-]?(?:TOKEN|HEADER))?)(?:$|[A-Z0-9_-])/;
+  /(?:[Pp]assword|PASSWORD|[Pp]asswd|PASSWD|[Pp]wd|PWD|[Ss]ecret|SECRET|[Tt]oken|TOKEN|[Aa]pi[_-]?[Kk]ey|API[_-]?KEY|APIKey|[Aa]uthorization|AUTHORIZATION|[Cc]redential|CREDENTIAL|[Aa]uth(?:[Ee]ntication|[_-]?(?:[Tt]oken|[Hh]eader))?|AUTH(?:ENTICATION|[_-]?(?:TOKEN|HEADER))?)(?:$|[A-Z0-9_-])/;
 
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/(\bBearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]'],

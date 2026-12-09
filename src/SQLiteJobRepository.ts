@@ -127,10 +127,10 @@ function camelToSnake(key: string): string {
 
 function uniqueValueForJsonExtract(value: unknown): InValue {
   if (value === null || value === undefined) return null;
-  if (value instanceof Date) return toMs(value);
+  if (value instanceof Date) return value.toISOString();
   if (typeof value === 'boolean') return value ? 1 : 0;
   if (typeof value === 'number' || typeof value === 'bigint' || typeof value === 'string') return value;
-  return JSON.stringify(value);
+  throw new TypeError(`Unsupported unique data value: ${Array.isArray(value) ? 'array' : typeof value}`);
 }
 
 async function exec(executor: SQLiteExecutor, sql: string, args: InValue[] = []): Promise<ResultSet> {

@@ -596,6 +596,20 @@ describe('SQLiteJobRepository', () => {
     expect((await repository.queryJobs({ name: 'u-null' })).total).toBe(1);
   });
 
+  it('matches a Date unique data value against stored ISO text', async () => {
+    const at = new Date('2026-01-01T00:00:00.000Z');
+    const unique = { 'data.at': at };
+    const first = await repository.saveJob(makeJob({ name: 'u-date', data: { at }, unique }), undefined);
+    const second = await repository.saveJob(makeJob({ name: 'u-date', data: { at }, unique }), undefined);
+    expect(second._id!.toString()).toBe(first._id!.toString());
+  });
+
+  it('rejects object unique data values instead of duplicating', async () => {
+    await expect(
+      repository.saveJob(makeJob({ name: 'u-obj', data: { f: { a: 1 } }, unique: { 'data.f': { a: 1 } } }), undefined)
+    ).rejects.toThrow(/Unsupported unique data value/);
+  });
+
   it('lockJob locks a job with null nextRunAt', async () => {
     const saved = await repository.saveJob(makeJob({ name: 'lock-null', nextRunAt: null }), undefined);
     const locked = await repository.lockJob(saved, undefined);

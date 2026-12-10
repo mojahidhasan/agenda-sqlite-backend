@@ -1,25 +1,40 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.0] - 2026-12-10
 
 ### Breaking changes
 
-- `SQLiteBackend` no longer enables the built-in `SQLiteNotificationChannel` by default. Set `disableNotifications: false` (or pass `notificationChannel`) to keep cross-process notifications; single-process use falls back to Agenda's own polling.
+- The built-in `SQLiteNotificationChannel` is no longer enabled by default. Set `disableNotifications: false` (or pass `notificationChannel`) to keep cross-process notifications; single-process use falls back to Agenda's own polling.
+- Passing `client` together with `url`, `authToken`, or other libsql options (such as `syncUrl` or `timeout`) now throws instead of silently ignoring the extra options. Remove the extra options, or drop `client` and let the backend create the connection.
+- Removed unused public type exports `JsonValue` and `SQLiteExecutor`. Remove those imports; no replacement is needed.
+- `SQLiteNotificationChannel.publish`/`publishState` before the first `connect()` now throw instead of silently losing the notification. Connect first, then publish.
+- `SQLiteBackend` no longer rewires or disconnects a caller-supplied `SQLiteNotificationChannel`; only the built-in channel is managed. Connect and disconnect your own channel yourself.
+
+### Added
+
+- `logRetentionMs` (direct `SQLiteJobLogger` option: `retentionMs`): delete log rows older than the window during `log()`. The default `0` keeps logs until `clearLogs()` is called.
 
 ### Changed
 
-- `SQLiteBackend` now rejects passing `client` together with `url` or `authToken` instead of silently ignoring them.
-- Removed unused public type exports `JsonValue` and `SQLiteExecutor`.
-- Added a plain index on the `name` column of the jobs table for name lookups and distinct-name queries.
+- Stored job `failReason` values are now redacted like log errors when `redactSecrets` is on (the default), via the new `SQLiteJobRepositoryConfig.redactSecrets` option, also wired through `SQLiteBackend`. Standalone JWTs and AWS-style keys are also redacted from log and notification text.
+- Enabling the built-in notification channel prints a one-time warning that it polls the notifications table on every connected process.
+- Added a plain index on the jobs table `name` column for name lookups and distinct-name queries.
+- Faster startup and data-filter queries: startup no longer issues failing `ALTER`s on current schemas, and simple scalar `data` filters are prefiltered before the containment check.
 
 ### Fixed
 
-- Audit fixes across the backend: unique lookups and `lockJob` match `NULL`; `fork` survives `type:'single'` and `unique` re-saves; reading a job or log row with corrupt stored JSON throws instead of returning `null`; redaction covers more secret shapes and key casings and caps its output; notification polling no longer throws on unlistened error events, retries are bounded, and reconnect gives up against a dead database; query limits are aligned so a past-end page reports the real total; partial saves keep `Date` values and skip days; and `unique` data values accept `Date` as ISO text while rejecting objects and arrays.
-- Empty `ids`/`names` filters now match nothing even when a singular `id`/`name` filter is also present (filters intersect), and an empty-object `data` filter alone no longer counts as removal criteria for `removeJobs`/`disableJobs`/`enableJobs`. Use `purgeAllJobs`/`agenda.cancelAll()` to delete all jobs.
-- `failReason` is now redacted like log errors when `redactSecrets` is on (the default) via a new repository option also wired through `SQLiteBackend`; literals such as standalone JWTs and AWS-style keys are redacted from log/notification text, and metadata redaction bounds now cover object structure and shared references, not just leaf values. The `__proto__` metadata key is preserved instead of dropped.
-- `SQLiteNotificationChannel.publish`/`publishState` now throw when called before the first `connect()` instead of silently losing the notification. Notification handler retries back off instead of burning all attempts within a second, and retention cleanup deletes at most one batch per poll/log call after a probe, instead of looping over the whole backlog.
-- `SQLiteBackend` no longer rewires or disconnects a caller-supplied `SQLiteNotificationChannel` (only the built-in channel is managed), and passing libsql options such as `syncUrl` or `timeout` together with `client` now throws instead of being silently ignored. Empty-string/empty-array logger `level`/`event` filters match nothing.
-- Faster startup and queries: `connect()` batches schema DDL and probes existing columns instead of issuing failing `ALTER`s on every startup, and `queryJobs` data filters prefilter simple scalar fields in SQL (`json_extract`) before the JS containment check.
+- Unique lookups and `lockJob` now match `NULL`: unique saves on a nullable field dedupe instead of duplicating, and `lockJob` can lock a job with `nextRunAt: null`.
+- `fork` survives `type: 'single'` and `unique` re-saves instead of being silently cleared.
+- Reading a job or log row with corrupt stored JSON now throws, naming the row, instead of returning `null` data.
+- Metadata redaction now charges structural overhead against its budget, so shared-reference graphs cannot expand without bound, and preserves `__proto__` keys instead of dropping them.
+- Notification polling no longer throws when no `'error'` listener is attached. Handler retries are bounded (the row is dropped after 3 failed attempts), back off instead of burning all attempts within a second, and reconnect gives up after the configured attempts against a dead database.
+- Past-end pages in `queryJobs` and `getLogs` now report the real match total instead of `0`.
+- Partial saves keep `Date` values and skip days when those fields are omitted.
+- `unique` data values accept `Date` (matched as ISO text) and reject objects and arrays instead of duplicating rows.
+- Empty `ids`/`names` filters match nothing, even beside a singular `id`/`name` filter (filters intersect). An empty-object `data` filter alone is no longer removal criteria for `removeJobs`/`disableJobs`/`enableJobs`; use `purgeAllJobs`/`agenda.cancelAll()` to delete all jobs.
+- Empty-string/empty-array logger `level`/`event` filters match nothing.
+- Retention cleanup probes first and deletes at most one batch per notification cleanup, or per `log()` call for logs, instead of looping over the whole backlog.
+- The `updated_at` timestamp trigger no longer recurses when SQLite `recursive_triggers` is on.
 
 ## [0.1.2] - 2026-12-07
 

@@ -1,6 +1,6 @@
 {
   "name": "agenda-sqlite-backend",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "SQLite, libsql and Turso backend for the Agenda job scheduler: persistent job queue, cron jobs and background tasks for Node.js and TypeScript.",
   "repository": {
     "type": "git",

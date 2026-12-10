@@ -25,6 +25,7 @@ import {
   getUpdateTimestampTriggerSQL,
 } from './schema.js';
 import { isRecord, num, parseJson } from './internal.js';
+import { sanitizeText } from './redact.js';
 import type { SQLiteExecutor, SQLiteJobRepositoryConfig, SQLiteJobRow, SQLiteSort } from './types.js';
 
 const log = debug('agenda:sqlite:repository');
@@ -64,6 +65,64 @@ const JOB_INSERT_COLUMNS =
   'id, name, priority, next_run_at, type, repeat_timezone, repeat_interval, data, repeat_at, ' +
   'disabled, fork, last_modified_by, start_date, end_date, skip_days, fail_reason, fail_count, failed_at, ' +
   'locked_at, last_run_at, last_finished_at, progress, debounce_started_at, created_at, updated_at';
+
+// One column spec for every job-save UPDATE path. `set`/`excluded` overwrite,
+// the coalesce modes keep the stored value when the incoming bind is null.
+// Bind order is load-bearing and differs per path, so each path keeps its own
+// column order below; the spec only owns the mode and value per column.
+type ParamUpdateMode = 'set' | 'coalesce';
+type ExcludedUpdateMode = 'excluded' | 'coalesceExcluded' | 'coalesceParam' | 'nextRunAt';
+interface JobSaveColumnSpec {
+  byId?: ParamUpdateMode;
+  single?: ExcludedUpdateMode;
+  unique?: ParamUpdateMode;
+}
+const JOB_SAVE_COLUMNS: Record<string, JobSaveColumnSpec> = {
+  name: { byId: 'set' },
+  priority: { byId: 'set', single: 'excluded', unique: 'set' },
+  next_run_at: { byId: 'set', single: 'nextRunAt', unique: 'set' },
+  type: { byId: 'set', unique: 'set' },
+  repeat_timezone: { byId: 'set', single: 'excluded', unique: 'set' },
+  repeat_interval: { byId: 'set', single: 'excluded', unique: 'set' },
+  data: { byId: 'set', single: 'excluded', unique: 'set' },
+  repeat_at: { byId: 'set', single: 'excluded', unique: 'set' },
+  disabled: { byId: 'coalesce', single: 'coalesceParam', unique: 'coalesce' },
+  fork: { byId: 'coalesce', single: 'coalesceParam', unique: 'coalesce' },
+  fail_reason: { byId: 'coalesce', single: 'coalesceExcluded', unique: 'coalesce' },
+  fail_count: { byId: 'coalesce', single: 'coalesceExcluded', unique: 'coalesce' },
+  failed_at: { byId: 'coalesce', single: 'coalesceExcluded', unique: 'coalesce' },
+  locked_at: { byId: 'coalesce', single: 'coalesceExcluded', unique: 'coalesce' },
+  last_run_at: { byId: 'coalesce', single: 'coalesceExcluded', unique: 'coalesce' },
+  last_finished_at: { byId: 'coalesce', single: 'coalesceExcluded', unique: 'coalesce' },
+  progress: { byId: 'coalesce', single: 'coalesceExcluded', unique: 'coalesce' },
+  debounce_started_at: { byId: 'coalesce', single: 'coalesceExcluded', unique: 'set' },
+  last_modified_by: { byId: 'set', single: 'excluded', unique: 'set' },
+  start_date: { byId: 'coalesce', single: 'coalesceExcluded', unique: 'coalesce' },
+  end_date: { byId: 'coalesce', single: 'coalesceExcluded', unique: 'coalesce' },
+  skip_days: { byId: 'coalesce', single: 'coalesceExcluded', unique: 'coalesce' },
+  updated_at: { byId: 'set', single: 'excluded', unique: 'set' },
+};
+const JOB_UPDATE_BY_ID_ORDER = (
+  'name priority next_run_at type repeat_timezone repeat_interval data repeat_at disabled fork ' +
+  'fail_reason fail_count failed_at locked_at last_run_at last_finished_at progress debounce_started_at ' +
+  'last_modified_by start_date end_date skip_days updated_at'
+).split(' ');
+const JOB_UPDATE_SINGLE_ORDER = (
+  'priority next_run_at repeat_timezone repeat_interval data repeat_at disabled fork last_modified_by ' +
+  'start_date end_date skip_days fail_reason fail_count failed_at locked_at last_run_at last_finished_at ' +
+  'progress debounce_started_at updated_at'
+).split(' ');
+const JOB_UPDATE_UNIQUE_ORDER = (
+  'priority next_run_at type repeat_timezone repeat_interval data repeat_at disabled fork locked_at ' +
+  'last_run_at last_finished_at progress fail_reason fail_count failed_at last_modified_by ' +
+  'debounce_started_at start_date end_date skip_days updated_at'
+).split(' ');
+interface JobSaveColumnContext {
+  nextRunAt: number | null;
+  debounceStartedAt: number | null;
+  lastModifiedBy: string | null;
+  now: number;
+}
 
 function jsonEqual(a: unknown, b: unknown): boolean {
   if (a === b) return true;
@@ -162,6 +221,44 @@ function uniqueValueForJsonExtract(value: unknown): InValue {
   throw new TypeError(`Unsupported unique data value: ${Array.isArray(value) ? 'array' : typeof value}`);
 }
 
+// SQL prefilter only: json_extract may over-admit (missing keys read as NULL,
+// true reads as 1), so callers must still run jsonContains on every row.
+function dataFilterPrefilter(filter: unknown): { conditions: string[]; params: InValue[] } {
+  const conditions: string[] = [];
+  const params: InValue[] = [];
+  if (!isRecord(filter)) return { conditions, params };
+
+  for (const [key, value] of Object.entries(filter)) {
+    if (!/^[A-Za-z0-9_]+$/.test(key)) continue;
+    // Non-finite numbers and out-of-int64 bigints cannot be bound; huge integers can
+    // round differently in SQLite than in JS. Leave those to the JS check.
+    if (
+      typeof value === 'number' &&
+      (!Number.isFinite(value) || (Number.isInteger(value) && Math.abs(value) > Number.MAX_SAFE_INTEGER))
+    ) {
+      continue;
+    }
+    if (typeof value === 'bigint' && (value < -(2n ** 63n) || value > 2n ** 63n - 1n)) continue;
+
+    let mapped: InValue;
+    try {
+      mapped = uniqueValueForJsonExtract(value);
+    } catch {
+      continue; // Nested objects/arrays: the JS containment check handles them.
+    }
+
+    if (value === null || value === undefined) {
+      conditions.push('json_extract(data, ?) IS NULL');
+      params.push(`$.${key}`);
+    } else {
+      conditions.push('json_extract(data, ?) = ?');
+      params.push(`$.${key}`, mapped);
+    }
+  }
+
+  return { conditions, params };
+}
+
 async function exec(executor: SQLiteExecutor, sql: string, args: InValue[] = []): Promise<ResultSet> {
   return executor.execute({ sql, args });
 }
@@ -173,6 +270,7 @@ export class SQLiteJobRepository implements JobRepository {
   private readonly ensureSchema: boolean;
   private readonly sort: SQLiteSort;
   private readonly maxQueryLimit: number;
+  private readonly redactSecrets: boolean;
 
   constructor(config: SQLiteJobRepositoryConfig) {
     this.client = config.client;
@@ -184,6 +282,11 @@ export class SQLiteJobRepository implements JobRepository {
     this.maxQueryLimit = Number.isFinite(configuredLimit)
       ? Math.max(1, Math.trunc(configuredLimit))
       : DEFAULT_MAX_QUERY_LIMIT;
+    this.redactSecrets = config.redactSecrets ?? true;
+  }
+
+  private failReasonForStorage(failReason: string | undefined): string | null {
+    return this.redactSecrets ? (sanitizeText(failReason) ?? null) : (failReason ?? null);
   }
 
   async connect(): Promise<void> {
@@ -194,19 +297,42 @@ export class SQLiteJobRepository implements JobRepository {
     }
 
     if (this.ensureSchema) {
-      await exec(this.client, getCreateTableSQL(this.tableName));
-      for (const sql of getCreateIndexesSQL(this.tableName)) {
-        await exec(this.client, sql);
-      }
+      const schemaSQL = [getCreateTableSQL(this.tableName), ...getCreateIndexesSQL(this.tableName)]
+        .map((sql) => sql.trim().replace(/;$/, ''))
+        .join(';\n');
+      await this.client.executeMultiple(`${schemaSQL};`);
       await this.applyMigrations();
       await this.client.executeMultiple(getUpdateTimestampTriggerSQL(this.tableName));
     }
   }
 
-  // On an up-to-date table all three ALTERs fail with "duplicate column" on
-  // every connect, costing three round-trips on remote databases.
+  // Probe the stored CREATE TABLE once and skip migrations whose column is
+  // already present: on an up-to-date table every ALTER otherwise fails with
+  // "duplicate column", costing round-trips on remote databases. If the probe
+  // row is missing or unparseable, fall back to attempting every migration;
+  // the duplicate-column catch also covers races between concurrent connects.
   private async applyMigrations(): Promise<void> {
+    const existingSql: string | null = await (async () => {
+      try {
+        const result = await exec(this.client, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, [
+          this.tableName,
+        ]);
+        const sql = result.rows[0]?.sql;
+        return typeof sql === 'string' ? sql : null;
+      } catch {
+        return null;
+      }
+    })();
+
     for (const sql of getMigrationSQL(this.tableName)) {
+      if (existingSql !== null) {
+        const match = /ADD COLUMN\s+(?:"([^"]+)"|\[([^\]]+)\]|`([^`]+)`|([A-Za-z_][A-Za-z0-9_]*))/i.exec(sql);
+        const column = match?.[1] ?? match?.[2] ?? match?.[3] ?? match?.[4];
+        if (column !== undefined) {
+          const pattern = new RegExp(`\\b${column.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+          if (pattern.test(existingSql)) continue;
+        }
+      }
       try {
         await exec(this.client, sql);
       } catch (error) {
@@ -267,10 +393,13 @@ export class SQLiteJobRepository implements JobRepository {
     value: string | undefined,
     values: string[] | undefined
   ): void {
+    // Singular and plural filters intersect: both present means both must match,
+    // so an empty plural array matches nothing even beside a singular filter.
     if (value !== undefined) {
       conditions.push(`${column} = ?`);
       params.push(value);
-    } else if (values) {
+    }
+    if (values !== undefined) {
       if (values.length === 0) {
         conditions.push('1 = 0');
       } else {
@@ -350,6 +479,10 @@ export class SQLiteJobRepository implements JobRepository {
 
     const now = new Date();
     const compare = this.createJobComparator(sort);
+    const prefilter = dataFilterPrefilter(data);
+    const scanConditions = [...conditions, ...prefilter.conditions];
+    const scanWhere = scanConditions.length > 0 ? `WHERE ${scanConditions.join(' AND ')}` : '';
+    const scanBaseParams = [...params, ...prefilter.params];
     // shortcut: buffers up to skip + limit whole rows, so a deep skip costs memory proportional
     // to skip; keep only sort keys and re-read the final page by id if that becomes a problem.
     const capacity = limit === 0 ? 0 : skip + limit;
@@ -358,8 +491,8 @@ export class SQLiteJobRepository implements JobRepository {
     let lastId: string | undefined;
 
     for (;;) {
-      const keysetWhere = lastId === undefined ? where : `${where ? `${where} AND` : 'WHERE'} id > ?`;
-      const scanParams = lastId === undefined ? params : [...params, lastId];
+      const keysetWhere = lastId === undefined ? scanWhere : `${scanWhere ? `${scanWhere} AND` : 'WHERE'} id > ?`;
+      const scanParams = lastId === undefined ? scanBaseParams : [...scanBaseParams, lastId];
       const scanSql =
         state === undefined
           ? `SELECT * FROM ${this.table} ${keysetWhere} ORDER BY id ASC LIMIT ?`
@@ -593,31 +726,49 @@ export class SQLiteJobRepository implements JobRepository {
     const params: InValue[] = [];
     let hasCriteria = false;
 
-    if (options.id) {
+    // Every present filter must match (AND). An empty ids/names array matches
+    // nothing; it must not be skipped because another filter is present.
+    if (options.id !== undefined) {
       conditions.push('id = ?');
       params.push(options.id.toString());
       hasCriteria = true;
-    } else if (options.ids && options.ids.length > 0) {
-      conditions.push(`id IN (${options.ids.map(() => '?').join(',')})`);
-      params.push(...options.ids.map((id) => id.toString()));
+    }
+    if (options.ids !== undefined) {
+      if (options.ids.length === 0) {
+        conditions.push('1 = 0');
+      } else {
+        conditions.push(`id IN (${options.ids.map(() => '?').join(',')})`);
+        params.push(...options.ids.map((id) => id.toString()));
+      }
       hasCriteria = true;
     }
 
-    if (options.name) {
+    if (options.name !== undefined) {
       conditions.push('name = ?');
       params.push(options.name);
       hasCriteria = true;
-    } else if (options.names && options.names.length > 0) {
-      conditions.push(`name IN (${options.names.map(() => '?').join(',')})`);
-      params.push(...options.names);
+    }
+    if (options.names !== undefined) {
+      if (options.names.length === 0) {
+        conditions.push('1 = 0');
+      } else {
+        conditions.push(`name IN (${options.names.map(() => '?').join(',')})`);
+        params.push(...options.names);
+      }
       hasCriteria = true;
-    } else if (options.notNames && options.notNames.length > 0) {
+    }
+    if (options.notNames && options.notNames.length > 0) {
       conditions.push(`name NOT IN (${options.notNames.map(() => '?').join(',')})`);
       params.push(...options.notNames);
       hasCriteria = true;
     }
 
-    if (options.data !== undefined) hasCriteria = true;
+    // Empty-object data matches every row (vacuous containment), so alone it
+    // is no criteria at all: the guard above must not let it purge/disable all.
+    // With other criteria it still applies as a filter in the scan below.
+    if (options.data !== undefined && !(isRecord(options.data) && Object.keys(options.data).length === 0)) {
+      hasCriteria = true;
+    }
 
     return { conditions, params, hasCriteria };
   }
@@ -644,7 +795,7 @@ export class SQLiteJobRepository implements JobRepository {
         toMs(job.nextRunAt),
         toMs(job.lastRunAt),
         job.progress ?? null,
-        job.failReason ?? null,
+        this.failReasonForStorage(job.failReason),
         job.failCount ?? null,
         toMs(job.failedAt),
         toMs(job.lastFinishedAt),
@@ -807,52 +958,119 @@ export class SQLiteJobRepository implements JobRepository {
     return this.rowToJob<DATA>(row);
   }
 
+  // Bind value for one save column. next_run_at/debounce_started_at may be
+  // computed per path (debounce), so they come from the context, not props.
+  private jobUpdateValue<DATA>(
+    column: string,
+    props: Omit<JobParameters<DATA>, '_id' | 'unique' | 'uniqueOpts'>,
+    ctx: JobSaveColumnContext
+  ): InValue {
+    switch (column) {
+      case 'name':
+        return props.name;
+      case 'priority':
+        return props.priority;
+      case 'next_run_at':
+        return ctx.nextRunAt;
+      case 'type':
+        return props.type;
+      case 'repeat_timezone':
+        return props.repeatTimezone ?? null;
+      case 'repeat_interval':
+        return props.repeatInterval ?? null;
+      case 'data':
+        return JSON.stringify(props.data ?? null);
+      case 'repeat_at':
+        return props.repeatAt ?? null;
+      case 'disabled':
+        return props.disabled === undefined ? null : props.disabled ? 1 : 0;
+      case 'fork':
+        return props.fork === undefined ? null : props.fork ? 1 : 0;
+      case 'fail_reason':
+        return this.failReasonForStorage(props.failReason);
+      case 'fail_count':
+        return props.failCount ?? null;
+      case 'failed_at':
+        return toMs(props.failedAt);
+      case 'locked_at':
+        return toMs(props.lockedAt);
+      case 'last_run_at':
+        return toMs(props.lastRunAt);
+      case 'last_finished_at':
+        return toMs(props.lastFinishedAt);
+      case 'progress':
+        return props.progress ?? null;
+      case 'debounce_started_at':
+        return ctx.debounceStartedAt;
+      case 'last_modified_by':
+        return ctx.lastModifiedBy;
+      case 'start_date':
+        return toMs(props.startDate);
+      case 'end_date':
+        return toMs(props.endDate);
+      case 'skip_days':
+        return props.skipDays ? JSON.stringify(props.skipDays) : null;
+      case 'updated_at':
+        return ctx.now;
+      default:
+        throw new Error(`Unknown job save column: ${column}`);
+    }
+  }
+
+  private buildParamUpdateSet<DATA>(
+    path: 'byId' | 'unique',
+    order: readonly string[],
+    props: Omit<JobParameters<DATA>, '_id' | 'unique' | 'uniqueOpts'>,
+    ctx: JobSaveColumnContext
+  ): { setSql: string; params: InValue[] } {
+    const fragments: string[] = [];
+    const params: InValue[] = [];
+    for (const column of order) {
+      const mode = JOB_SAVE_COLUMNS[column]?.[path];
+      if (mode === undefined) throw new Error(`No ${path} mode for job save column: ${column}`);
+      fragments.push(mode === 'set' ? `${column} = ?` : `${column} = COALESCE(?,${column})`);
+      params.push(this.jobUpdateValue(column, props, ctx));
+    }
+    return { setSql: fragments.join(', '), params };
+  }
+
+  private buildExcludedUpdateSet<DATA>(
+    props: Omit<JobParameters<DATA>, '_id' | 'unique' | 'uniqueOpts'>,
+    ctx: JobSaveColumnContext,
+    nextRunAtSql: string
+  ): { setSql: string; extraParams: InValue[] } {
+    const fragments: string[] = [];
+    const extraParams: InValue[] = [];
+    for (const column of JOB_UPDATE_SINGLE_ORDER) {
+      const mode = JOB_SAVE_COLUMNS[column]?.single;
+      if (mode === undefined) throw new Error(`No single mode for job save column: ${column}`);
+      if (mode === 'nextRunAt') {
+        fragments.push(`${column} = ${nextRunAtSql}`);
+      } else if (mode === 'excluded') {
+        fragments.push(`${column} = excluded.${column}`);
+      } else if (mode === 'coalesceExcluded') {
+        fragments.push(`${column} = COALESCE(excluded.${column},${this.table}.${column})`);
+      } else {
+        fragments.push(`${column} = COALESCE(?, ${this.table}.${column})`);
+        extraParams.push(this.jobUpdateValue(column, props, ctx));
+      }
+    }
+    return { setSql: fragments.join(', '), extraParams };
+  }
+
   private async updateJobById<DATA>(
     executor: SQLiteExecutor,
     id: string,
     props: Omit<JobParameters<DATA>, '_id' | 'unique' | 'uniqueOpts'>,
     lastModifiedBy: string | null
   ): Promise<SQLiteJobRow | undefined> {
-    const result = await exec(
-      executor,
-      `UPDATE ${this.table}
-       SET name = ?, priority = ?, next_run_at = ?, type = ?, repeat_timezone = ?, repeat_interval = ?,
-           data = ?, repeat_at = ?, disabled = COALESCE(?,disabled), fork = COALESCE(?,fork),
-           fail_reason = COALESCE(?,fail_reason), fail_count = COALESCE(?,fail_count), failed_at = COALESCE(?,failed_at),
-           locked_at = COALESCE(?,locked_at), last_run_at = COALESCE(?,last_run_at),
-           last_finished_at = COALESCE(?,last_finished_at), progress = COALESCE(?,progress),
-           debounce_started_at = COALESCE(?,debounce_started_at),
-           last_modified_by = ?, start_date = COALESCE(?,start_date), end_date = COALESCE(?,end_date),
-           skip_days = COALESCE(?,skip_days), updated_at = ?
-       WHERE id = ?
-       RETURNING *`,
-      [
-        props.name,
-        props.priority,
-        toMs(props.nextRunAt),
-        props.type,
-        props.repeatTimezone ?? null,
-        props.repeatInterval ?? null,
-        JSON.stringify(props.data ?? null),
-        props.repeatAt ?? null,
-        props.disabled === undefined ? null : props.disabled ? 1 : 0,
-        props.fork === undefined ? null : props.fork ? 1 : 0,
-        props.failReason ?? null,
-        props.failCount ?? null,
-        toMs(props.failedAt),
-        toMs(props.lockedAt),
-        toMs(props.lastRunAt),
-        toMs(props.lastFinishedAt),
-        props.progress ?? null,
-        toMs(props.debounceStartedAt),
-        lastModifiedBy,
-        toMs(props.startDate),
-        toMs(props.endDate),
-        props.skipDays ? JSON.stringify(props.skipDays) : null,
-        Date.now(),
-        id,
-      ]
-    );
+    const { setSql, params } = this.buildParamUpdateSet('byId', JOB_UPDATE_BY_ID_ORDER, props, {
+      nextRunAt: toMs(props.nextRunAt),
+      debounceStartedAt: toMs(props.debounceStartedAt),
+      lastModifiedBy,
+      now: Date.now(),
+    });
+    const result = await exec(executor, `UPDATE ${this.table} SET ${setSql} WHERE id = ? RETURNING *`, [...params, id]);
     return result.rows[0] as unknown as SQLiteJobRow | undefined;
   }
 
@@ -881,7 +1099,7 @@ export class SQLiteJobRepository implements JobRepository {
       toMs(props.startDate),
       toMs(props.endDate),
       props.skipDays ? JSON.stringify(props.skipDays) : null,
-      props.failReason ?? null,
+      this.failReasonForStorage(props.failReason),
       props.failCount ?? null,
       toMs(props.failedAt),
       toMs(props.lockedAt),
@@ -914,38 +1132,23 @@ export class SQLiteJobRepository implements JobRepository {
       toMs(props.debounceStartedAt),
       lastModifiedBy
     );
+    const { setSql, extraParams } = this.buildExcludedUpdateSet(
+      props,
+      {
+        nextRunAt: toMs(props.nextRunAt),
+        debounceStartedAt: toMs(props.debounceStartedAt),
+        lastModifiedBy,
+        now,
+      },
+      nextRunAtSQL
+    );
     const result = await exec(
       executor,
       `INSERT INTO ${this.table} (${JOB_INSERT_COLUMNS}) VALUES (${values.map(() => '?').join(', ')})
        ON CONFLICT(name) WHERE type = 'single'
-       DO UPDATE SET
-         priority = excluded.priority,
-         next_run_at = ${nextRunAtSQL},
-         repeat_timezone = excluded.repeat_timezone,
-         repeat_interval = excluded.repeat_interval,
-         data = excluded.data,
-         repeat_at = excluded.repeat_at,
-         disabled = COALESCE(?, ${this.table}.disabled),
-         fork = COALESCE(?, ${this.table}.fork),
-         last_modified_by = excluded.last_modified_by,
-         start_date = COALESCE(excluded.start_date, ${this.table}.start_date),
-         end_date = COALESCE(excluded.end_date, ${this.table}.end_date),
-         skip_days = COALESCE(excluded.skip_days, ${this.table}.skip_days),
-         fail_reason = COALESCE(excluded.fail_reason,${this.table}.fail_reason),
-         fail_count = COALESCE(excluded.fail_count,${this.table}.fail_count),
-         failed_at = COALESCE(excluded.failed_at,${this.table}.failed_at),
-         locked_at = COALESCE(excluded.locked_at,${this.table}.locked_at),
-         last_run_at = COALESCE(excluded.last_run_at,${this.table}.last_run_at),
-         last_finished_at = COALESCE(excluded.last_finished_at,${this.table}.last_finished_at),
-         progress = COALESCE(excluded.progress,${this.table}.progress),
-         debounce_started_at = COALESCE(excluded.debounce_started_at,${this.table}.debounce_started_at),
-         updated_at = excluded.updated_at
+       DO UPDATE SET ${setSql}
        RETURNING *`,
-      [
-        ...values,
-        props.disabled === undefined ? null : props.disabled ? 1 : 0,
-        props.fork === undefined ? null : props.fork ? 1 : 0,
-      ]
+      [...values, ...extraParams]
     );
 
     return result.rows[0] as unknown as SQLiteJobRow;
@@ -1093,45 +1296,16 @@ export class SQLiteJobRepository implements JobRepository {
       }
     }
 
-    const result = await exec(
-      executor,
-      `UPDATE ${this.table}
-       SET priority = ?, next_run_at = ?, type = ?, repeat_timezone = ?, repeat_interval = ?, data = ?,
-           repeat_at = ?, disabled = COALESCE(?,disabled), fork = COALESCE(?,fork),
-           locked_at = COALESCE(?,locked_at), last_run_at = COALESCE(?,last_run_at),
-           last_finished_at = COALESCE(?,last_finished_at), progress = COALESCE(?,progress),
-           fail_reason = COALESCE(?,fail_reason), fail_count = COALESCE(?,fail_count), failed_at = COALESCE(?,failed_at),
-           last_modified_by = ?, debounce_started_at = ?,
-           start_date = COALESCE(?,start_date), end_date = COALESCE(?,end_date),
-           skip_days = COALESCE(?,skip_days), updated_at = ?
-       WHERE id = ?
-       RETURNING *`,
-      [
-        props.priority,
-        nextRunAt,
-        props.type,
-        props.repeatTimezone ?? null,
-        props.repeatInterval ?? null,
-        JSON.stringify(props.data ?? null),
-        props.repeatAt ?? null,
-        props.disabled === undefined ? null : props.disabled ? 1 : 0,
-        props.fork === undefined ? null : props.fork ? 1 : 0,
-        toMs(props.lockedAt),
-        toMs(props.lastRunAt),
-        toMs(props.lastFinishedAt),
-        props.progress ?? null,
-        props.failReason ?? null,
-        props.failCount ?? null,
-        toMs(props.failedAt),
-        lastModifiedBy,
-        debounceStartedAt,
-        toMs(props.startDate),
-        toMs(props.endDate),
-        props.skipDays ? JSON.stringify(props.skipDays) : null,
-        Date.now(),
-        existing.id,
-      ]
-    );
+    const { setSql, params } = this.buildParamUpdateSet('unique', JOB_UPDATE_UNIQUE_ORDER, props, {
+      nextRunAt,
+      debounceStartedAt,
+      lastModifiedBy,
+      now: Date.now(),
+    });
+    const result = await exec(executor, `UPDATE ${this.table} SET ${setSql} WHERE id = ? RETURNING *`, [
+      ...params,
+      existing.id,
+    ]);
 
     return result.rows[0] as unknown as SQLiteJobRow;
   }

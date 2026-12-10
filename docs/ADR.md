@@ -4,20 +4,21 @@ Audience: future maintainers. This file collects the decisions behind the curren
 
 How to add a decision: append the next number, date it, and mark any record it replaces as _Superseded by ADR-XXX_. Do not rewrite history in an accepted ADR; corrections that only fix facts may be edited in place.
 
-| #       | Decision                                                                                | Status                                                   |
-| ------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| ADR-001 | Build a community `AgendaBackend` driver on `@libsql/client` for Agenda v6              | Accepted, 2026-11-29                                     |
-| ADR-002 | Store dates as epoch-ms integers, payloads as JSON text, flags as 0/1                   | Accepted, 2026-11-29                                     |
-| ADR-003 | Claim jobs with one atomic `UPDATE … RETURNING` statement                               | Accepted, 2026-11-29                                     |
-| ADR-004 | Implement save semantics as an upsert family (by-id, single, unique+debounce)           | Accepted, 2026-11-29                                     |
-| ADR-005 | Notifications are a durable polling outbox with a per-process cursor                    | Accepted, 2026-11-29                                     |
-| ADR-006 | Redact secrets by default at the log/notification boundary only                         | Accepted, 2026-11-29                                     |
-| ADR-007 | Trusted-caller boundary: no auth or tenancy in the library                              | Accepted, 2026-11-29                                     |
-| ADR-008 | `authToken` only over `libsql:`/`https:`/`wss:` URLs                                    | Accepted, 2026-11-29                                     |
-| ADR-009 | Embed schema management (idempotent DDL + additive migrations + trigger)                | Accepted, 2026-11-29                                     |
-| ADR-010 | Client ownership and packaging: bundle `@libsql/client`, peer-depend on `agenda`        | Accepted, 2026-11-29; install wording refined 2026-11-30 |
-| ADR-011 | Notifications opt-in by default, with a one-time polling warning                        | Accepted, 2026-12-09                                     |
-| ADR-012 | Audit corrections: SQL NULL matching, corrupt-JSON throws, fork preservation, SQL state | Accepted, 2026-12-09                                     |
+| #       | Decision                                                                                          | Status                                                               |
+| ------- | ------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| ADR-001 | Build a community `AgendaBackend` driver on `@libsql/client` for Agenda v6                        | Accepted, 2026-11-29                                                 |
+| ADR-002 | Store dates as epoch-ms integers, payloads as JSON text, flags as 0/1                             | Accepted, 2026-11-29; corrupt-JSON consequence superseded by ADR-012 |
+| ADR-003 | Claim jobs with one atomic `UPDATE … RETURNING` statement                                         | Accepted, 2026-11-29                                                 |
+| ADR-004 | Implement save semantics as an upsert family (by-id, single, unique+debounce)                     | Accepted, 2026-11-29                                                 |
+| ADR-005 | Notifications are a durable polling outbox with a per-process cursor                              | Accepted, 2026-11-29                                                 |
+| ADR-006 | Redact secrets by default at the log/notification boundary only                                   | Accepted, 2026-11-29; `failReason` scope amended by ADR-013          |
+| ADR-007 | Trusted-caller boundary: no auth or tenancy in the library                                        | Accepted, 2026-11-29                                                 |
+| ADR-008 | `authToken` only over `libsql:`/`https:`/`wss:` URLs                                              | Accepted, 2026-11-29                                                 |
+| ADR-009 | Embed schema management (idempotent DDL + additive migrations + trigger)                          | Accepted, 2026-11-29; startup probing amended by ADR-013             |
+| ADR-010 | Client ownership and packaging: bundle `@libsql/client`, peer-depend on `agenda`                  | Accepted, 2026-11-29; install wording refined 2026-11-30             |
+| ADR-011 | Notifications opt-in by default, with a one-time polling warning                                  | Accepted, 2026-12-09                                                 |
+| ADR-012 | Audit corrections: SQL NULL matching, corrupt-JSON throws, fork preservation, SQL state           | Accepted, 2026-12-09                                                 |
+| ADR-013 | Audit corrections II: failReason redaction, filter guards, probe-bounded cleanup, startup probing | Accepted, 2026-12-10                                                 |
 
 ---
 
@@ -146,3 +147,15 @@ How to add a decision: append the next number, date it, and mark any record it r
 **Alternatives considered:** Leaving semantics as shipped and documenting the quirks (unique-on-nullable and fork loss corrupt job state silently — documentation does not stop duplicate runs). Rewriting the `data` containment scan to id-cursor paging in the same pass (rejected: result ordering by the requested sort must be preserved; the scan keeps `OFFSET` paging and only its state check moved to SQL).
 
 **Consequences:** The listed behaviours change (in the breaking-change release notes where public), the three insert paths share one values builder so the preserving rules live in one place, and state logic now exists twice — Agenda's `computeJobState` for returned rows and the SQL `CASE` for filtering — kept honest by tests that pin every state.
+
+## ADR-013: Audit corrections II — redaction scope, filter guards, bounded cleanup, startup probing
+
+**Status:** Accepted, 2026-12-10. Amends ADR-006 (redaction scope) and ADR-009 (startup migrations). Refines ADR-005/ADR-011 (notification cleanup and retry backoff) and ADR-010 (client ownership).
+
+**Context:** A second audit pass over the working tree found doc/code drift and four small correctness gaps: `fail_reason` was stored unredacted while every other human-read error string was sanitized; empty `ids`/`names` beside a singular filter were skipped instead of intersecting to nothing, and `data: {}` alone counted as removal criteria; retention cleanup looped deletes and ran a DELETE even when nothing had expired; and every startup paid failing `ALTER`s. Notification publish before the first `connect()` also silently lost messages, and handler-failure polls reset the backoff delay.
+
+**Decision:** Redact stored `failReason` like log errors whenever `redactSecrets` is on (new `SQLiteJobRepositoryConfig.redactSecrets`, wired through `SQLiteBackend`); job `data` stays unredacted. Empty `ids`/`names` match nothing even beside a singular filter, and an empty-object `data` filter alone is no removal criteria for `removeJobs`/`disableJobs`/`enableJobs` (use `purgeAllJobs` to delete all). `publish`/`publishState` before the first `connect()` throw. Retention cleanup probes for expired rows first, then deletes at most one bounded batch per cleanup (notifications) or per `log()` call (logs). `connect()` batches schema DDL and probes `sqlite_master` to skip migrations whose columns already exist, falling back to the duplicate-column swallow. `queryJobs` data filters prefilter simple scalar fields in SQL via `json_extract` and always verify containment in JavaScript. A caller-supplied `SQLiteNotificationChannel` is not rewired or disconnected by `SQLiteBackend`, and passing any libsql config option together with `client` throws.
+
+**Alternatives considered:** Leaving `fail_reason` unredacted (dashboards read it exactly like log errors, so the leak surface stayed open). Looping retention deletes until the backlog is gone (one call could lock a remote database for seconds; probe-plus-one-batch keeps maintenance bounded and predictable).
+
+**Consequences:** `failReason` values change shape for existing rows only on new writes; callers relying on silent publish-before-connect or on no-criteria removals now get a throw or a no-op. Startup on current schemas pays one batched DDL round-trip plus a probe instead of three failing ALTERs.

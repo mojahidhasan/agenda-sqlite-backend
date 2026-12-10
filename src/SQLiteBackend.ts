@@ -25,6 +25,7 @@ export class SQLiteBackend implements AgendaBackend {
   readonly ownsConnection: boolean;
 
   private readonly client: Client;
+  private readonly ownsNotificationChannel: boolean;
 
   constructor(config: SQLiteBackendConfig = {}) {
     const {
@@ -56,6 +57,12 @@ export class SQLiteBackend implements AgendaBackend {
       if (url !== undefined || authToken !== undefined) {
         throw new Error('Pass either client or url/authToken, not both');
       }
+      const libsqlKeys = Object.keys(libsqlConfig).filter(
+        (key) => (libsqlConfig as Record<string, unknown>)[key] !== undefined
+      );
+      if (libsqlKeys.length > 0) {
+        throw new Error(`Pass either client or libsql config options (${libsqlKeys.join(', ')}), not both`);
+      }
       this.client = client;
       this.ownsConnection = false;
     } else {
@@ -75,6 +82,7 @@ export class SQLiteBackend implements AgendaBackend {
       ensureSchema: schema,
       sort,
       maxQueryLimit,
+      redactSecrets,
     });
 
     const sqliteLogger = new SQLiteJobLogger({
@@ -86,6 +94,7 @@ export class SQLiteBackend implements AgendaBackend {
     });
     this.logger = sqliteLogger;
 
+    this.ownsNotificationChannel = !notificationChannel && disableNotifications === false;
     if (notificationChannel) {
       this.notificationChannel = notificationChannel;
     } else if (disableNotifications === false) {
@@ -110,13 +119,13 @@ export class SQLiteBackend implements AgendaBackend {
   async connect(): Promise<void> {
     await this.repository.connect();
     await this.logger.setClient(this.client);
-    if (this.notificationChannel instanceof SQLiteNotificationChannel) {
+    if (this.ownsNotificationChannel && this.notificationChannel instanceof SQLiteNotificationChannel) {
       this.notificationChannel.setClient(this.client);
     }
   }
 
   async disconnect(): Promise<void> {
-    if (this.notificationChannel instanceof SQLiteNotificationChannel) {
+    if (this.ownsNotificationChannel && this.notificationChannel instanceof SQLiteNotificationChannel) {
       await this.notificationChannel.disconnect();
     }
     if (this.ownsConnection && !this.client.closed) {

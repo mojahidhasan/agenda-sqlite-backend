@@ -29,4 +29,4 @@ This policy covers `agenda-sqlite-backend` source, tests, and published packages
 
 This library is trusted-caller only. It provides no authentication, authorization, or tenant isolation. Callers must enforce those controls before allowing untrusted users to enqueue or query jobs.
 
-The library parameterizes SQL, validates table identifiers, bounds reads, enforces secure URLs for `authToken`, and redacts common secret formats from logs by default. Redaction is a best-effort safeguard, not a guarantee for arbitrary secret formats.
+The library parameterizes SQL, validates table identifiers, bounds reads, enforces secure URLs for `authToken`, and redacts common secret formats from logs, notification errors, and stored job `failReason` values by default. Redaction is a best-effort safeguard, not a guarantee for arbitrary secret formats.

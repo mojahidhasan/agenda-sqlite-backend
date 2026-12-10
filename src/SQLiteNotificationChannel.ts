@@ -170,7 +170,7 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
   }
 
   private async insertNotification(kind: 'job' | 'state', payload: string): Promise<void> {
-    if (!this.client) throw new Error('SQLiteNotificationChannel not connected');
+    if (!this.client || !this.cursorInitialized) throw new Error('SQLiteNotificationChannel not connected');
     await this.ensureInitialized();
     await this.client.execute({
       sql: `INSERT INTO ${this.table} (channel, kind, payload, created_at) VALUES (?, ?, ?, ?)`,
@@ -188,14 +188,14 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
     this.stopPolling();
     let delay = this.pollIntervalMs;
     const tick = async () => {
-      let fetched = 0;
+      let delivered = 0;
       try {
-        fetched = await this.poll();
+        delivered = await this.poll();
       } catch (error) {
         this.emit('error', error instanceof Error ? error : new Error(String(error)));
         if (this._state === 'connected') this.scheduleReconnect();
       }
-      delay = fetched > 0 ? this.pollIntervalMs : Math.min(delay * 2, MAX_POLL_BACKOFF_MS);
+      delay = delivered > 0 ? this.pollIntervalMs : Math.min(delay * 2, MAX_POLL_BACKOFF_MS);
       if (this._state === 'connected') {
         this.timer = setTimeout(tick, delay);
         this.timer.unref?.();
@@ -222,6 +222,10 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
         args: [this.config.channelName, this.cursor, this.pollBatchSize],
       });
 
+      // Rows whose cursor advanced this tick (delivered, parse-skipped, or
+      // dropped after max attempts). A handler failure that breaks the loop
+      // is not counted, so startPolling backs off instead of resetting delay.
+      let delivered = 0;
       for (const raw of result.rows) {
         if (this._state !== 'connected') break;
         const row = raw as unknown as SQLiteNotificationRow;
@@ -236,6 +240,7 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
         } catch (error) {
           this.emit('error', error instanceof Error ? error : new Error(String(error)));
           this.cursor = num(row.id) ?? 0;
+          delivered += 1;
           continue;
         }
 
@@ -265,6 +270,7 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
             this.cursor = rowId;
             this.failedRowId = -1;
             this.failedAttempts = 0;
+            delivered += 1;
             continue;
           }
           break;
@@ -272,6 +278,7 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
         this.failedRowId = -1;
         this.failedAttempts = 0;
         this.cursor = num(row.id) ?? 0;
+        delivered += 1;
       }
 
       try {
@@ -279,7 +286,7 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
       } catch (error) {
         this.emit('error', error instanceof Error ? error : new Error(String(error)));
       }
-      return result.rows.length;
+      return delivered;
     } finally {
       this.polling = false;
     }
@@ -291,17 +298,20 @@ export class SQLiteNotificationChannel extends BaseNotificationChannel {
     if (now - this.lastCleanupAt < this.cleanupIntervalMs) return;
     this.lastCleanupAt = now;
 
-    for (;;) {
-      const result = await this.client.execute({
-        sql: `DELETE FROM ${this.table} WHERE id IN (
+    const cutoff = now - this.retentionMs;
+    const probe = await this.client.execute({
+      sql: `SELECT 1 FROM ${this.table} WHERE channel = ? AND id <= ? AND created_at < ? LIMIT 1`,
+      args: [this.config.channelName, this.cursor, cutoff],
+    });
+    if (probe.rows.length === 0) return;
+    await this.client.execute({
+      sql: `DELETE FROM ${this.table} WHERE id IN (
           SELECT id FROM ${this.table}
           WHERE channel = ? AND id <= ? AND created_at < ?
           ORDER BY id LIMIT ?
         )`,
-        args: [this.config.channelName, this.cursor, now - this.retentionMs, this.pollBatchSize],
-      });
-      if (result.rowsAffected < this.pollBatchSize) break;
-    }
+      args: [this.config.channelName, this.cursor, cutoff, this.pollBatchSize],
+    });
   }
 
   private serializeNotification(notification: JobNotification): string {

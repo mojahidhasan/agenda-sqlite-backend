@@ -289,6 +289,51 @@ describe('SQLiteNotificationChannel', () => {
     }
   });
 
+  it('rejects publish and publishState before first connect', async () => {
+    const fresh = new SQLiteNotificationChannel({
+      client: sqlite.client,
+      tableName: 'agenda_notifications_before_connect',
+      channelName: 'agenda_jobs',
+      pollIntervalMs: 10,
+    });
+    const received: string[] = [];
+    fresh.subscribe((n) => {
+      received.push(n.jobName);
+    });
+    try {
+      await expect(
+        fresh.publish({
+          jobId: toJobId('early'),
+          jobName: 'early',
+          nextRunAt: null,
+          priority: 0,
+          timestamp: new Date(),
+        })
+      ).rejects.toThrow(/not connected/);
+      await expect(
+        fresh.publishState({
+          type: 'start',
+          jobId: toJobId('early'),
+          jobName: 'early',
+          timestamp: new Date(),
+        })
+      ).rejects.toThrow(/not connected/);
+
+      await fresh.connect();
+      await fresh.publish({
+        jobId: toJobId('after'),
+        jobName: 'after-connect',
+        nextRunAt: null,
+        priority: 0,
+        timestamp: new Date(),
+      });
+      await waitFor(() => received.length === 1);
+      expect(received[0]).toBe('after-connect');
+    } finally {
+      await fresh.disconnect();
+    }
+  });
+
   it('disconnect stops polling', async () => {
     await channel.disconnect();
     expect(channel.state).toBe('disconnected');
@@ -398,6 +443,57 @@ describe('SQLiteNotificationChannel', () => {
     expect(errors.length).toBeLessThanOrEqual(3);
   });
 
+  it('backs off when handler fails with zero delivered rows (poll returns delivered count)', async () => {
+    const backoffChannel = new SQLiteNotificationChannel({
+      client: sqlite.client,
+      tableName: 'agenda_notifications_backoff',
+      channelName: 'agenda_jobs',
+      pollIntervalMs: 50,
+      retentionMs: 0,
+    });
+    const attempts: number[] = [];
+    const delivered: string[] = [];
+    backoffChannel.subscribe((n) => {
+      if (n.jobName === 'flaky') {
+        attempts.push(Date.now());
+        if (attempts.length < 3) throw new Error('handler down');
+      }
+      delivered.push(n.jobName);
+    });
+    await backoffChannel.connect();
+    try {
+      await backoffChannel.publish({
+        jobId: toJobId('flaky'),
+        jobName: 'flaky',
+        nextRunAt: null,
+        priority: 0,
+        timestamp: new Date(),
+      });
+      await backoffChannel.publish({
+        jobId: toJobId('following'),
+        jobName: 'following',
+        nextRunAt: null,
+        priority: 0,
+        timestamp: new Date(),
+      });
+
+      for (let attempt = 0; attempt < 200 && delivered.length < 2; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+
+      expect(attempts).toHaveLength(3);
+      expect(delivered).toEqual(['flaky', 'following']);
+      const gap1 = attempts[1] - attempts[0];
+      const gap2 = attempts[2] - attempts[1];
+      // Backoff: first retry waits 2*pollIntervalMs (~100), second ~200.
+      // Old fetched-count code retried at pollIntervalMs each time (~50/~50).
+      expect(gap1).toBeGreaterThanOrEqual(80);
+      expect(gap2).toBeGreaterThanOrEqual(gap1 + 30);
+    } finally {
+      await backoffChannel.disconnect();
+    }
+  });
+
   it('deletes expired notifications in batches', async () => {
     const base = sqlite.client;
     const seedChannel = new SQLiteNotificationChannel({
@@ -449,16 +545,125 @@ describe('SQLiteNotificationChannel', () => {
       pollIntervalMs: 10,
       pollBatchSize: 10,
       retentionMs: 1,
-      cleanupIntervalMs: 60000,
+      // One batch per cleanup invocation; interval 0 lets successive polls drain the rest.
+      cleanupIntervalMs: 0,
     });
     await batchChannel.connect();
     try {
-      await new Promise((r) => setTimeout(r, 150));
+      for (let attempt = 0; attempt < 200; attempt++) {
+        const result = await base.execute('SELECT COUNT(*) as count FROM agenda_notifications_batch');
+        if (Number(result.rows[0]?.count) === 0) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
       const result = await base.execute('SELECT COUNT(*) as count FROM agenda_notifications_batch');
       expect(Number(result.rows[0]?.count)).toBe(0);
       expect(deleteStatements).toBeGreaterThan(1);
     } finally {
       await batchChannel.disconnect();
+    }
+  });
+
+  it('deletes at most one batch of expired notifications per poll cleanup', async () => {
+    const base = sqlite.client;
+    const seedChannel = new SQLiteNotificationChannel({
+      client: base,
+      tableName: 'agenda_notifications_onebatch',
+      channelName: 'agenda_jobs',
+      pollIntervalMs: 10,
+      pollBatchSize: 10,
+      retentionMs: 0,
+    });
+    await seedChannel.connect();
+    const received: string[] = [];
+    seedChannel.subscribe((n) => {
+      received.push(n.jobName);
+    });
+    for (let i = 0; i < 25; i++) {
+      await base.execute({
+        sql: 'INSERT INTO agenda_notifications_onebatch (channel, kind, payload, created_at) VALUES (?, ?, ?, ?)',
+        args: [
+          'agenda_jobs',
+          'job',
+          JSON.stringify({
+            jobId: `old-${i}`,
+            jobName: 'old',
+            nextRunAt: null,
+            priority: 0,
+            timestamp: new Date(0).toISOString(),
+          }),
+          Date.now() - 60000,
+        ],
+      });
+    }
+    await waitFor(() => received.length === 25);
+    await seedChannel.disconnect();
+
+    let deletes = 0;
+    let probes = 0;
+    const wrapped = {
+      protocol: base.protocol,
+      execute: async (statement: { sql?: string } | string) => {
+        const sql = typeof statement === 'string' ? statement : (statement?.sql ?? '');
+        const upper = sql.trim().toUpperCase();
+        if (upper.startsWith('DELETE')) deletes++;
+        else if (upper.startsWith('SELECT 1 FROM')) probes++;
+        return base.execute(statement as never);
+      },
+    } as unknown as typeof base;
+    // Long cleanup interval: only the first poll after connect runs cleanup.
+    const batchChannel = new SQLiteNotificationChannel({
+      client: wrapped,
+      tableName: 'agenda_notifications_onebatch',
+      channelName: 'agenda_jobs',
+      pollIntervalMs: 10,
+      pollBatchSize: 10,
+      retentionMs: 1,
+      cleanupIntervalMs: 60000,
+    });
+    await batchChannel.connect();
+    try {
+      for (let attempt = 0; attempt < 100 && deletes === 0; attempt++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      await new Promise((r) => setTimeout(r, 100));
+      expect(probes).toBe(1);
+      expect(deletes).toBe(1);
+      const result = await base.execute('SELECT COUNT(*) as count FROM agenda_notifications_onebatch');
+      expect(Number(result.rows[0]?.count)).toBe(15);
+    } finally {
+      await batchChannel.disconnect();
+    }
+  });
+
+  it('skips DELETE when no notification is expired', async () => {
+    const base = sqlite.client;
+    let deletes = 0;
+    let probes = 0;
+    const wrapped = {
+      protocol: base.protocol,
+      execute: async (statement: { sql?: string } | string) => {
+        const sql = typeof statement === 'string' ? statement : (statement?.sql ?? '');
+        const upper = sql.trim().toUpperCase();
+        if (upper.startsWith('DELETE')) deletes++;
+        else if (upper.startsWith('SELECT 1 FROM')) probes++;
+        return base.execute(statement as never);
+      },
+    } as unknown as typeof base;
+    const emptyChannel = new SQLiteNotificationChannel({
+      client: wrapped,
+      tableName: 'agenda_notifications_nonexpired',
+      channelName: 'agenda_jobs',
+      pollIntervalMs: 10,
+      retentionMs: 1,
+      cleanupIntervalMs: 0,
+    });
+    await emptyChannel.connect();
+    try {
+      await new Promise((r) => setTimeout(r, 80));
+      expect(probes).toBeGreaterThanOrEqual(1);
+      expect(deletes).toBe(0);
+    } finally {
+      await emptyChannel.disconnect();
     }
   });
 

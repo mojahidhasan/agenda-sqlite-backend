@@ -15,6 +15,11 @@
 ### Fixed
 
 - Audit fixes across the backend: unique lookups and `lockJob` match `NULL`; `fork` survives `type:'single'` and `unique` re-saves; reading a job or log row with corrupt stored JSON throws instead of returning `null`; redaction covers more secret shapes and key casings and caps its output; notification polling no longer throws on unlistened error events, retries are bounded, and reconnect gives up against a dead database; query limits are aligned so a past-end page reports the real total; partial saves keep `Date` values and skip days; and `unique` data values accept `Date` as ISO text while rejecting objects and arrays.
+- Empty `ids`/`names` filters now match nothing even when a singular `id`/`name` filter is also present (filters intersect), and an empty-object `data` filter alone no longer counts as removal criteria for `removeJobs`/`disableJobs`/`enableJobs`. Use `purgeAllJobs`/`agenda.cancelAll()` to delete all jobs.
+- `failReason` is now redacted like log errors when `redactSecrets` is on (the default) via a new repository option also wired through `SQLiteBackend`; literals such as standalone JWTs and AWS-style keys are redacted from log/notification text, and metadata redaction bounds now cover object structure and shared references, not just leaf values. The `__proto__` metadata key is preserved instead of dropped.
+- `SQLiteNotificationChannel.publish`/`publishState` now throw when called before the first `connect()` instead of silently losing the notification. Notification handler retries back off instead of burning all attempts within a second, and retention cleanup deletes at most one batch per poll/log call after a probe, instead of looping over the whole backlog.
+- `SQLiteBackend` no longer rewires or disconnects a caller-supplied `SQLiteNotificationChannel` (only the built-in channel is managed), and passing libsql options such as `syncUrl` or `timeout` together with `client` now throws instead of being silently ignored. Empty-string/empty-array logger `level`/`event` filters match nothing.
+- Faster startup and queries: `connect()` batches schema DDL and probes existing columns instead of issuing failing `ALTER`s on every startup, and `queryJobs` data filters prefilter simple scalar fields in SQL (`json_extract`) before the JS containment check.
 
 ## [0.1.2] - 2026-12-07
 

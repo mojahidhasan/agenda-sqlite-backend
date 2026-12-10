@@ -177,6 +177,94 @@ describe('SQLiteJobRepository', () => {
     expect(pageRows).toBe(1200); // every row visited exactly once
   });
 
+  it('prefilters simple scalar data filters in SQL and still verifies containment in JS', async () => {
+    const seeds: Array<{ name: string; data: unknown }> = [
+      { name: 'match', data: { x: 1, flag: true } },
+      { name: 'two', data: { x: 2, flag: true } },
+      { name: 'missing', data: { y: 1 } },
+      { name: 'null-x', data: { x: null, flag: false } },
+      { name: 'string-x', data: { x: '1', flag: 1 } },
+      { name: 'bool-x', data: { x: true, flag: 1 } },
+      { name: 'nested-match', data: { nested: { value: 1 } } },
+      { name: 'dotted', data: { 'x.y': 1 } },
+    ];
+    for (const [index, seed] of seeds.entries()) {
+      await repository.saveJob(
+        makeJob({ name: seed.name, data: seed.data, nextRunAt: new Date(1000 * (index + 1)) }),
+        undefined
+      );
+    }
+
+    const statements: string[] = [];
+    const base = sqlite.client;
+    const wrapped = {
+      protocol: base.protocol,
+      execute: async (statement: string | { sql: string }) => {
+        statements.push(typeof statement === 'string' ? statement : statement.sql);
+        return base.execute(statement as never);
+      },
+    } as unknown as Client;
+    const repo = new SQLiteJobRepository({ client: wrapped, tableName: 'agenda_jobs', ensureSchema: false });
+    const scanSql = () => statements.join('\n');
+
+    statements.length = 0;
+    const byX = await repo.queryJobs({ data: { x: 1 }, sort: { nextRunAt: 'asc' } });
+    expect(byX.total).toBe(1);
+    expect(byX.jobs.map((job) => job.name)).toEqual(['match']);
+    expect(scanSql()).toContain('json_extract(data');
+
+    statements.length = 0;
+    const nullX = await repo.queryJobs({ data: { x: null }, sort: { nextRunAt: 'asc' } });
+    // The IS NULL prefilter also admits the missing-x row; the JS check rejects it.
+    expect(nullX.jobs.map((job) => job.name)).toEqual(['null-x']);
+    expect(scanSql()).toContain('json_extract(data');
+
+    const byFlag = await repo.queryJobs({ data: { flag: true }, sort: { nextRunAt: 'asc' } });
+    // Boolean true maps to 1 in SQL, admitting numeric flag rows; JS rejects them.
+    expect(byFlag.jobs.map((job) => job.name)).toEqual(['match', 'two']);
+
+    statements.length = 0;
+    const nested = await repo.queryJobs({ data: { nested: { value: 1 } } });
+    expect(nested.jobs.map((job) => job.name)).toEqual(['nested-match']);
+    expect(scanSql()).not.toContain('json_extract(data');
+
+    statements.length = 0;
+    const dotted = await repo.queryJobs({ data: { 'x.y': 1 } });
+    expect(dotted.jobs.map((job) => job.name)).toEqual(['dotted']);
+    expect(scanSql()).not.toContain('json_extract(data');
+  });
+
+  it('prefilters data filters inside the state scan', async () => {
+    await repository.saveJob(
+      makeJob({ name: 'queued-match', nextRunAt: new Date(Date.now() - 1000), data: { x: 1 } }),
+      undefined
+    );
+    await repository.saveJob(
+      makeJob({ name: 'queued-other', nextRunAt: new Date(Date.now() - 1000), data: { x: 2 } }),
+      undefined
+    );
+    await repository.saveJob(
+      makeJob({ name: 'scheduled-match', nextRunAt: new Date(Date.now() + 60_000), data: { x: 1 } }),
+      undefined
+    );
+
+    const statements: string[] = [];
+    const base = sqlite.client;
+    const wrapped = {
+      protocol: base.protocol,
+      execute: async (statement: string | { sql: string }) => {
+        statements.push(typeof statement === 'string' ? statement : statement.sql);
+        return base.execute(statement as never);
+      },
+    } as unknown as Client;
+    const repo = new SQLiteJobRepository({ client: wrapped, tableName: 'agenda_jobs', ensureSchema: false });
+
+    const result = await repo.queryJobs({ state: 'queued', data: { x: 1 } });
+    expect(result.total).toBe(1);
+    expect(result.jobs.map((job) => job.name)).toEqual(['queued-match']);
+    expect(statements.join('\n')).toContain('json_extract(data');
+  });
+
   it('keeps data-filtered order identical to the SQL path for every sort', async () => {
     const seeds = [
       { id: 'id-0', name: 'delta', nextRunAt: 2, lastRunAt: 1, lastFinishedAt: 3, priority: 1, data: { k: 2 } },
@@ -283,6 +371,86 @@ describe('SQLiteJobRepository', () => {
     await expect(remote.connect()).resolves.toBeUndefined();
   });
 
+  it('batches schema creation and skips migrations already present on reconnect', async () => {
+    const fresh = await mockSQLite();
+    try {
+      const statements: string[] = [];
+      const batches: string[] = [];
+      const base = fresh.client;
+      const wrapped = {
+        protocol: base.protocol,
+        execute: async (statement: string | { sql: string }) => {
+          statements.push(typeof statement === 'string' ? statement : statement.sql);
+          return base.execute(statement as never);
+        },
+        executeMultiple: async (sql: string) => {
+          batches.push(sql);
+          return base.executeMultiple(sql);
+        },
+      } as unknown as Client;
+      const repo = new SQLiteJobRepository({ client: wrapped, tableName: 'agenda_jobs', ensureSchema: true });
+
+      await repo.connect();
+      statements.length = 0;
+      batches.length = 0;
+
+      await new SQLiteJobRepository({ client: wrapped, tableName: 'agenda_jobs', ensureSchema: true }).connect();
+
+      expect(statements.some((sql) => sql.includes('ALTER TABLE'))).toBe(false);
+      expect(statements.some((sql) => sql.includes('CREATE INDEX'))).toBe(false);
+      expect(statements.some((sql) => sql.includes('sqlite_master'))).toBe(true);
+      expect(statements.length).toBeLessThanOrEqual(4);
+      expect(batches).toHaveLength(2);
+      expect(batches.join('\n')).toContain('CREATE INDEX');
+    } finally {
+      await fresh.disconnect();
+    }
+  });
+
+  it('adds start_date, end_date, and skip_days to a pre-existing old table', async () => {
+    const fresh = await mockSQLite();
+    try {
+      await fresh.client.execute(`
+CREATE TABLE "agenda_jobs" (
+  id TEXT PRIMARY KEY NOT NULL,
+  name TEXT NOT NULL,
+  priority INTEGER NOT NULL DEFAULT 0,
+  next_run_at INTEGER,
+  type TEXT NOT NULL DEFAULT 'normal' CHECK (type IN ('normal','single')),
+  locked_at INTEGER,
+  last_finished_at INTEGER,
+  failed_at INTEGER,
+  fail_count INTEGER,
+  fail_reason TEXT,
+  repeat_timezone TEXT,
+  last_run_at INTEGER,
+  repeat_interval TEXT,
+  data TEXT NOT NULL DEFAULT '{}',
+  repeat_at TEXT,
+  disabled INTEGER NOT NULL DEFAULT 0,
+  progress REAL,
+  fork INTEGER NOT NULL DEFAULT 0,
+  last_modified_by TEXT,
+  debounce_started_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);`);
+
+      const repo = new SQLiteJobRepository({ client: fresh.client, tableName: 'agenda_jobs', ensureSchema: true });
+      await repo.connect();
+
+      const startDate = new Date('2026-03-01T00:00:00.000Z');
+      const endDate = new Date('2026-04-01T00:00:00.000Z');
+      const saved = await repo.saveJob(makeJob({ name: 'legacy', startDate, endDate, skipDays: [1, 3] }), undefined);
+      const loaded = await repo.getJobById(saved._id!.toString());
+      expect(loaded?.startDate).toEqual(startDate);
+      expect(loaded?.endDate).toEqual(endDate);
+      expect(loaded?.skipDays).toEqual([1, 3]);
+    } finally {
+      await fresh.disconnect();
+    }
+  });
+
   it('chunks large ids and names filters', async () => {
     const ids = Array.from({ length: 1000 }, (_, index) => `missing-${index}`);
     const names = Array.from({ length: 1000 }, (_, index) => `missing-name-${index}`);
@@ -346,6 +514,25 @@ describe('SQLiteJobRepository', () => {
 
     expect((await repository.queryJobs({ ids: [] })).jobs).toEqual([]);
     expect((await repository.queryJobs({ names: [] })).jobs).toEqual([]);
+  });
+
+  it('treats empty ids and names arrays as no matches even with singular filters', async () => {
+    const a = await repository.saveJob(makeJob({ name: 'a' }), undefined);
+
+    expect((await repository.queryJobs({ name: 'a', names: [] })).total).toBe(0);
+    expect((await repository.queryJobs({ id: a._id!.toString(), ids: [] })).total).toBe(0);
+    expect(await repository.removeJobs({ ids: [], name: 'a' })).toBe(0);
+    expect(await repository.disableJobs({ names: [], name: 'a' })).toBe(0);
+    expect((await repository.getJobById(a._id!.toString()))!.disabled).toBe(false);
+  });
+
+  it('does not count empty-object data as removal criteria', async () => {
+    const a = await repository.saveJob(makeJob({ name: 'a', data: { userId: 1 } }), undefined);
+
+    expect(await repository.removeJobs({ data: {} })).toBe(0);
+    expect(await repository.disableJobs({ data: {} })).toBe(0);
+    expect((await repository.getJobById(a._id!.toString()))!.disabled).toBe(false);
+    expect(await repository.removeJobs({ name: 'a', data: {} })).toBe(1);
   });
 
   it('getJobsOverview, getDistinctJobNames, getQueueSize', async () => {
@@ -437,6 +624,54 @@ describe('SQLiteJobRepository', () => {
         undefined
       )
     ).rejects.toThrow(/no longer exists/);
+  });
+
+  it('redacts secrets in failReason saved via saveJobState by default', async () => {
+    const saved = await repository.saveJob(makeJob({ name: 'fail-redact-state' }), undefined);
+    await repository.saveJobState(
+      {
+        ...saved,
+        failReason: 'connect failed postgres://user:hunter2@db/x password=swordfish',
+      },
+      undefined
+    );
+
+    const loaded = await repository.getJobById(saved._id!.toString());
+    expect(loaded!.failReason).toContain('[REDACTED]');
+    expect(loaded!.failReason).not.toContain('hunter2');
+    expect(loaded!.failReason).not.toContain('swordfish');
+  });
+
+  it('redacts secrets in failReason saved via insert by default', async () => {
+    const saved = await repository.saveJob(
+      makeJob({
+        name: 'fail-redact-insert',
+        failReason: 'connect failed postgres://user:hunter2@db/x password=swordfish',
+      }),
+      undefined
+    );
+
+    const loaded = await repository.getJobById(saved._id!.toString());
+    expect(loaded!.failReason).toContain('[REDACTED]');
+    expect(loaded!.failReason).not.toContain('hunter2');
+    expect(loaded!.failReason).not.toContain('swordfish');
+  });
+
+  it('stores failReason verbatim when redactSecrets is false', async () => {
+    const plain = new SQLiteJobRepository({
+      client: sqlite.client,
+      tableName: 'agenda_jobs',
+      ensureSchema: true,
+      redactSecrets: false,
+    });
+    await plain.connect();
+
+    const secret = 'connect failed postgres://user:hunter2@db/x password=swordfish';
+    const saved = await plain.saveJob(makeJob({ name: 'fail-plain', failReason: secret }), undefined);
+    expect((await plain.getJobById(saved._id!.toString()))!.failReason).toBe(secret);
+
+    await plain.saveJobState({ ...saved, failReason: secret }, undefined);
+    expect((await plain.getJobById(saved._id!.toString()))!.failReason).toBe(secret);
   });
 
   it('saveJob update persists processor-managed fields', async () => {
@@ -917,5 +1152,372 @@ describe('SQLiteJobRepository', () => {
       args: ['{broken', saved._id!.toString()],
     });
     await expect(repository.getJobById(saved._id!.toString())).rejects.toThrow(/invalid stored JSON/i);
+  });
+
+  it('pin updateJobById: outright columns overwrite, COALESCE columns preserve when omitted', async () => {
+    const seed = {
+      failedAt: new Date('2026-01-11T00:00:00.000Z'),
+      lockedAt: new Date('2026-01-12T00:00:00.000Z'),
+      lastRunAt: new Date('2026-01-13T00:00:00.000Z'),
+      lastFinishedAt: new Date('2026-01-14T00:00:00.000Z'),
+      debounceStartedAt: new Date('2026-01-15T00:00:00.000Z'),
+      startDate: new Date('2026-01-16T00:00:00.000Z'),
+      endDate: new Date('2026-12-16T00:00:00.000Z'),
+    };
+    const saved = await repository.saveJob(
+      makeJob({
+        name: 'pin-byid',
+        priority: 11,
+        nextRunAt: new Date('2027-02-01T00:00:00.000Z'),
+        repeatTimezone: 'Europe/Paris',
+        repeatInterval: '10 minutes',
+        data: { v: 1 },
+        repeatAt: 'every 10 minutes',
+        disabled: true,
+        fork: true,
+        failReason: 'initial boom',
+        failCount: 3,
+        progress: 44,
+        skipDays: [1, 3],
+        ...seed,
+      }),
+      { lastModifiedBy: 'creator-a' }
+    );
+
+    const updated = await repository.saveJob(
+      {
+        _id: saved._id,
+        name: 'pin-byid-renamed',
+        priority: 22,
+        nextRunAt: new Date('2027-03-01T00:00:00.000Z'),
+        type: 'normal',
+        data: { v: 2 },
+      },
+      { lastModifiedBy: 'editor-a' }
+    );
+
+    // Outright columns take the new (or null) values.
+    expect(updated.name).toBe('pin-byid-renamed');
+    expect(updated.priority).toBe(22);
+    expect(updated.nextRunAt!.toISOString()).toBe('2027-03-01T00:00:00.000Z');
+    expect(updated.type).toBe('normal');
+    expect(updated.data).toEqual({ v: 2 });
+    expect(updated.repeatTimezone).toBeUndefined();
+    expect(updated.repeatInterval).toBeUndefined();
+    expect(updated.repeatAt).toBeUndefined();
+    expect(updated.lastModifiedBy).toBe('editor-a');
+    // COALESCE columns keep the seeded values when omitted.
+    expect(updated.disabled).toBe(true);
+    expect(updated.fork).toBe(true);
+    expect(updated.failReason).toBe('initial boom');
+    expect(updated.failCount).toBe(3);
+    expect(updated.failedAt!.toISOString()).toBe(seed.failedAt.toISOString());
+    expect(updated.lockedAt!.toISOString()).toBe(seed.lockedAt.toISOString());
+    expect(updated.lastRunAt!.toISOString()).toBe(seed.lastRunAt.toISOString());
+    expect(updated.lastFinishedAt!.toISOString()).toBe(seed.lastFinishedAt.toISOString());
+    expect(updated.progress).toBe(44);
+    expect(updated.debounceStartedAt!.toISOString()).toBe(seed.debounceStartedAt.toISOString());
+    expect(updated.startDate!.toISOString()).toBe(seed.startDate.toISOString());
+    expect(updated.endDate!.toISOString()).toBe(seed.endDate.toISOString());
+    expect(updated.skipDays).toEqual([1, 3]);
+
+    const overwritten = await repository.saveJob(
+      {
+        _id: saved._id,
+        name: 'pin-byid-renamed',
+        priority: 22,
+        nextRunAt: new Date('2027-03-01T00:00:00.000Z'),
+        type: 'normal',
+        data: { v: 2 },
+        disabled: false,
+        fork: false,
+        failReason: 'connect failed postgres://user:hunter2@db/x password=swordfish',
+        failCount: 0,
+        failedAt: new Date('2026-04-11T00:00:00.000Z'),
+        lockedAt: new Date('2026-04-12T00:00:00.000Z'),
+        lastRunAt: new Date('2026-04-13T00:00:00.000Z'),
+        lastFinishedAt: new Date('2026-04-14T00:00:00.000Z'),
+        progress: 0,
+        debounceStartedAt: new Date('2026-04-15T00:00:00.000Z'),
+        startDate: new Date('2026-04-16T00:00:00.000Z'),
+        endDate: new Date('2026-12-17T00:00:00.000Z'),
+        skipDays: [2, 4],
+      },
+      undefined
+    );
+    expect(overwritten.disabled).toBe(false);
+    expect(overwritten.fork).toBe(false);
+    expect(overwritten.failReason).toContain('[REDACTED]');
+    expect(overwritten.failReason).not.toContain('hunter2');
+    expect(overwritten.failReason).not.toContain('swordfish');
+    expect(overwritten.failCount).toBe(0);
+    expect(overwritten.failedAt!.toISOString()).toBe('2026-04-11T00:00:00.000Z');
+    expect(overwritten.lockedAt!.toISOString()).toBe('2026-04-12T00:00:00.000Z');
+    expect(overwritten.lastRunAt!.toISOString()).toBe('2026-04-13T00:00:00.000Z');
+    expect(overwritten.lastFinishedAt!.toISOString()).toBe('2026-04-14T00:00:00.000Z');
+    expect(overwritten.progress).toBe(0);
+    expect(overwritten.debounceStartedAt!.toISOString()).toBe('2026-04-15T00:00:00.000Z');
+    expect(overwritten.startDate!.toISOString()).toBe('2026-04-16T00:00:00.000Z');
+    expect(overwritten.endDate!.toISOString()).toBe('2026-12-17T00:00:00.000Z');
+    expect(overwritten.skipDays).toEqual([2, 4]);
+  });
+
+  it('pin saveSingle: excluded columns overwrite, COALESCE columns preserve when omitted', async () => {
+    const seed = {
+      failedAt: new Date('2026-01-11T00:00:00.000Z'),
+      lockedAt: new Date('2026-01-12T00:00:00.000Z'),
+      lastRunAt: new Date('2026-01-13T00:00:00.000Z'),
+      lastFinishedAt: new Date('2026-01-14T00:00:00.000Z'),
+      debounceStartedAt: new Date('2026-01-15T00:00:00.000Z'),
+      startDate: new Date('2026-01-16T00:00:00.000Z'),
+      endDate: new Date('2026-12-16T00:00:00.000Z'),
+    };
+    const saved = await repository.saveJob(
+      makeJob({
+        name: 'pin-single',
+        type: 'single',
+        priority: 11,
+        nextRunAt: new Date('2027-02-01T00:00:00.000Z'),
+        repeatTimezone: 'Europe/Paris',
+        repeatInterval: '10 minutes',
+        data: { v: 1 },
+        repeatAt: 'every 10 minutes',
+        disabled: true,
+        fork: true,
+        failReason: 'initial boom',
+        failCount: 3,
+        progress: 44,
+        skipDays: [1, 3],
+        ...seed,
+      }),
+      { lastModifiedBy: 'creator-b' }
+    );
+
+    const updated = await repository.saveJob(
+      makeJob({
+        name: 'pin-single',
+        type: 'single',
+        priority: 22,
+        nextRunAt: new Date('2027-03-01T00:00:00.000Z'),
+        data: { v: 2 },
+      }),
+      { lastModifiedBy: 'editor-b' }
+    );
+
+    expect(updated._id!.toString()).toBe(saved._id!.toString());
+    expect(updated.priority).toBe(22);
+    expect(updated.nextRunAt!.toISOString()).toBe('2027-03-01T00:00:00.000Z');
+    expect(updated.data).toEqual({ v: 2 });
+    expect(updated.repeatTimezone).toBeUndefined();
+    expect(updated.repeatInterval).toBeUndefined();
+    expect(updated.repeatAt).toBeUndefined();
+    expect(updated.lastModifiedBy).toBe('editor-b');
+    expect(updated.type).toBe('single');
+    expect(updated.name).toBe('pin-single');
+    // COALESCE(excluded.x, existing.x) and the disabled/fork extra binds preserve omitted values.
+    expect(updated.disabled).toBe(true);
+    expect(updated.fork).toBe(true);
+    expect(updated.failReason).toBe('initial boom');
+    expect(updated.failCount).toBe(3);
+    expect(updated.failedAt!.toISOString()).toBe(seed.failedAt.toISOString());
+    expect(updated.lockedAt!.toISOString()).toBe(seed.lockedAt.toISOString());
+    expect(updated.lastRunAt!.toISOString()).toBe(seed.lastRunAt.toISOString());
+    expect(updated.lastFinishedAt!.toISOString()).toBe(seed.lastFinishedAt.toISOString());
+    expect(updated.progress).toBe(44);
+    expect(updated.debounceStartedAt!.toISOString()).toBe(seed.debounceStartedAt.toISOString());
+    expect(updated.startDate!.toISOString()).toBe(seed.startDate.toISOString());
+    expect(updated.endDate!.toISOString()).toBe(seed.endDate.toISOString());
+    expect(updated.skipDays).toEqual([1, 3]);
+
+    const overwritten = await repository.saveJob(
+      makeJob({
+        name: 'pin-single',
+        type: 'single',
+        priority: 22,
+        nextRunAt: new Date('2027-03-01T00:00:00.000Z'),
+        data: { v: 2 },
+        disabled: false,
+        fork: false,
+        failReason: 'connect failed postgres://user:hunter2@db/x password=swordfish',
+        failCount: 0,
+        failedAt: new Date('2026-04-11T00:00:00.000Z'),
+        lockedAt: new Date('2026-04-12T00:00:00.000Z'),
+        lastRunAt: new Date('2026-04-13T00:00:00.000Z'),
+        lastFinishedAt: new Date('2026-04-14T00:00:00.000Z'),
+        progress: 0,
+        debounceStartedAt: new Date('2026-04-15T00:00:00.000Z'),
+        startDate: new Date('2026-04-16T00:00:00.000Z'),
+        endDate: new Date('2026-12-17T00:00:00.000Z'),
+        skipDays: [2, 4],
+      }),
+      undefined
+    );
+    expect(overwritten.disabled).toBe(false);
+    expect(overwritten.fork).toBe(false);
+    expect(overwritten.failReason).toContain('[REDACTED]');
+    expect(overwritten.failReason).not.toContain('hunter2');
+    expect(overwritten.failReason).not.toContain('swordfish');
+    expect(overwritten.failCount).toBe(0);
+    expect(overwritten.failedAt!.toISOString()).toBe('2026-04-11T00:00:00.000Z');
+    expect(overwritten.lockedAt!.toISOString()).toBe('2026-04-12T00:00:00.000Z');
+    expect(overwritten.lastRunAt!.toISOString()).toBe('2026-04-13T00:00:00.000Z');
+    expect(overwritten.lastFinishedAt!.toISOString()).toBe('2026-04-14T00:00:00.000Z');
+    expect(overwritten.progress).toBe(0);
+    expect(overwritten.debounceStartedAt!.toISOString()).toBe('2026-04-15T00:00:00.000Z');
+    expect(overwritten.startDate!.toISOString()).toBe('2026-04-16T00:00:00.000Z');
+    expect(overwritten.endDate!.toISOString()).toBe('2026-12-17T00:00:00.000Z');
+    expect(overwritten.skipDays).toEqual([2, 4]);
+
+    // A due incoming nextRunAt must not replace the existing one.
+    const due = await repository.saveJob(
+      makeJob({ name: 'pin-single-due', type: 'single', priority: 1, nextRunAt: new Date('2026-01-01T00:00:00.000Z') }),
+      undefined
+    );
+    const dueUpdated = await repository.saveJob(
+      makeJob({
+        name: 'pin-single-due',
+        type: 'single',
+        priority: 2,
+        nextRunAt: new Date('2026-02-01T00:00:00.000Z'),
+        data: { v: 9 },
+      }),
+      undefined
+    );
+    expect(dueUpdated._id!.toString()).toBe(due._id!.toString());
+    expect(dueUpdated.nextRunAt!.toISOString()).toBe('2026-01-01T00:00:00.000Z');
+    expect(dueUpdated.priority).toBe(2);
+    expect(dueUpdated.data).toEqual({ v: 9 });
+  });
+
+  it('pin updateUnique: outright columns overwrite, COALESCE preserve, debounce_started_at is outright computed', async () => {
+    const unique = { name: 'pin-unique' };
+    const seed = {
+      failedAt: new Date('2026-01-11T00:00:00.000Z'),
+      lockedAt: new Date('2026-01-12T00:00:00.000Z'),
+      lastRunAt: new Date('2026-01-13T00:00:00.000Z'),
+      lastFinishedAt: new Date('2026-01-14T00:00:00.000Z'),
+      startDate: new Date('2026-01-16T00:00:00.000Z'),
+      endDate: new Date('2026-12-16T00:00:00.000Z'),
+    };
+    const saved = await repository.saveJob(
+      makeJob({
+        name: 'pin-unique',
+        unique,
+        uniqueOpts: { debounce: { delay: 60000 } },
+        priority: 11,
+        nextRunAt: new Date('2027-02-01T00:00:00.000Z'),
+        repeatTimezone: 'Europe/Paris',
+        repeatInterval: '10 minutes',
+        data: { v: 1 },
+        repeatAt: 'every 10 minutes',
+        disabled: true,
+        fork: true,
+        failReason: 'initial boom',
+        failCount: 3,
+        progress: 44,
+        skipDays: [1, 3],
+        ...seed,
+      }),
+      { lastModifiedBy: 'creator-c' }
+    );
+    expect(saved.debounceStartedAt).toBeInstanceOf(Date);
+
+    const updated = await repository.saveJob(
+      makeJob({
+        name: 'pin-unique',
+        unique,
+        priority: 22,
+        nextRunAt: new Date('2027-03-01T00:00:00.000Z'),
+        data: { v: 2 },
+      }),
+      { lastModifiedBy: 'editor-c' }
+    );
+
+    expect(updated._id!.toString()).toBe(saved._id!.toString());
+    expect(updated.priority).toBe(22);
+    expect(updated.nextRunAt!.toISOString()).toBe('2027-03-01T00:00:00.000Z');
+    expect(updated.type).toBe('normal');
+    expect(updated.data).toEqual({ v: 2 });
+    expect(updated.repeatTimezone).toBeUndefined();
+    expect(updated.repeatInterval).toBeUndefined();
+    expect(updated.repeatAt).toBeUndefined();
+    expect(updated.lastModifiedBy).toBe('editor-c');
+    // Distinct from the other paths: debounce_started_at is outright the computed
+    // value, which is null without debounce options, so the seeded value is cleared.
+    expect(updated.debounceStartedAt).toBeUndefined();
+    expect(updated.disabled).toBe(true);
+    expect(updated.fork).toBe(true);
+    expect(updated.failReason).toBe('initial boom');
+    expect(updated.failCount).toBe(3);
+    expect(updated.failedAt!.toISOString()).toBe(seed.failedAt.toISOString());
+    expect(updated.lockedAt!.toISOString()).toBe(seed.lockedAt.toISOString());
+    expect(updated.lastRunAt!.toISOString()).toBe(seed.lastRunAt.toISOString());
+    expect(updated.lastFinishedAt!.toISOString()).toBe(seed.lastFinishedAt.toISOString());
+    expect(updated.progress).toBe(44);
+    expect(updated.startDate!.toISOString()).toBe(seed.startDate.toISOString());
+    expect(updated.endDate!.toISOString()).toBe(seed.endDate.toISOString());
+    expect(updated.skipDays).toEqual([1, 3]);
+
+    const overwritten = await repository.saveJob(
+      makeJob({
+        name: 'pin-unique',
+        unique,
+        priority: 22,
+        nextRunAt: new Date('2027-03-01T00:00:00.000Z'),
+        data: { v: 2 },
+        disabled: false,
+        fork: false,
+        failReason: 'connect failed postgres://user:hunter2@db/x password=swordfish',
+        failCount: 0,
+        failedAt: new Date('2026-04-11T00:00:00.000Z'),
+        lockedAt: new Date('2026-04-12T00:00:00.000Z'),
+        lastRunAt: new Date('2026-04-13T00:00:00.000Z'),
+        lastFinishedAt: new Date('2026-04-14T00:00:00.000Z'),
+        progress: 0,
+        debounceStartedAt: new Date('2026-04-15T00:00:00.000Z'),
+        startDate: new Date('2026-04-16T00:00:00.000Z'),
+        endDate: new Date('2026-12-17T00:00:00.000Z'),
+        skipDays: [2, 4],
+      }),
+      undefined
+    );
+    expect(overwritten.disabled).toBe(false);
+    expect(overwritten.fork).toBe(false);
+    expect(overwritten.failReason).toContain('[REDACTED]');
+    expect(overwritten.failReason).not.toContain('hunter2');
+    expect(overwritten.failReason).not.toContain('swordfish');
+    expect(overwritten.failCount).toBe(0);
+    expect(overwritten.failedAt!.toISOString()).toBe('2026-04-11T00:00:00.000Z');
+    expect(overwritten.lockedAt!.toISOString()).toBe('2026-04-12T00:00:00.000Z');
+    expect(overwritten.lastRunAt!.toISOString()).toBe('2026-04-13T00:00:00.000Z');
+    expect(overwritten.lastFinishedAt!.toISOString()).toBe('2026-04-14T00:00:00.000Z');
+    expect(overwritten.progress).toBe(0);
+    // Props debounceStartedAt is ignored here too: computed value (null) wins outright.
+    expect(overwritten.debounceStartedAt).toBeUndefined();
+    expect(overwritten.startDate!.toISOString()).toBe('2026-04-16T00:00:00.000Z');
+    expect(overwritten.endDate!.toISOString()).toBe('2026-12-17T00:00:00.000Z');
+    expect(overwritten.skipDays).toEqual([2, 4]);
+
+    const before = Date.now();
+    const debounced = await repository.saveJob(
+      makeJob({
+        name: 'pin-unique',
+        unique,
+        uniqueOpts: { debounce: { delay: 1000 } },
+        priority: 22,
+        nextRunAt: new Date('2027-03-01T00:00:00.000Z'),
+        data: { v: 2 },
+      }),
+      undefined
+    );
+    const after = Date.now();
+    expect(debounced._id!.toString()).toBe(saved._id!.toString());
+    expect(debounced.debounceStartedAt).toBeInstanceOf(Date);
+    expect(debounced.debounceStartedAt!.getTime()).toBeGreaterThanOrEqual(before - 10);
+    expect(debounced.debounceStartedAt!.getTime()).toBeLessThanOrEqual(after + 10);
+    expect(debounced.nextRunAt!.getTime()).toBeGreaterThanOrEqual(before + 900);
+    expect(debounced.nextRunAt!.getTime()).toBeLessThanOrEqual(after + 1100);
+    expect(debounced.progress).toBe(0);
+    expect(debounced.failCount).toBe(0);
   });
 });

@@ -108,7 +108,7 @@ const backend = new SQLiteBackend({ client });
 
 `SQLiteBackendConfig` extends `@libsql/client` `Config`, omitting `url` and `authToken` in favor of optional `url`/`authToken`.
 
-Pass either `client` or `url`/`authToken`, not both: the constructor throws when `client` is combined with either.
+Pass either `client` or `url`/`authToken`, not both: the constructor throws when `client` is combined with either, or with other libsql config options such as `syncUrl` or `timeout`.
 
 | Option                          | Default                                  | Purpose                                                                                                                                              |
 | ------------------------------- | ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -122,10 +122,10 @@ Pass either `client` or `url`/`authToken`, not both: the constructor throws when
 | `ensureSchema`                  | `true`                                   | Create the schema.                                                                                                                                   |
 | `sort`                          | `{ nextRunAt: 'asc', priority: 'desc' }` | Job order.                                                                                                                                           |
 | `maxQueryLimit`                 | `1000`                                   | Hard cap for `queryJobs` page size; `limit` above the cap is clamped.                                                                                |
-| `redactSecrets`                 | `true`                                   | Redact secrets in logs and notification errors. See [Redact secrets in logs](#redact-secrets-in-logs).                                               |
+| `redactSecrets`                 | `true`                                   | Redact secrets in logs, notification errors, and job `failReason` values. See [Redact secrets in logs](#redact-secrets-in-logs).                     |
 | `disableNotifications`          | `true`                                   | Built-in channel is created only when set to `false` (or when `notificationChannel` is supplied).                                                    |
 | `notificationChannel`           | —                                        | External `NotificationChannel`.                                                                                                                      |
-| `notificationPollIntervalMs`    | `250`                                    | Base poll interval; doubles when idle up to 5 s, resets when rows arrive.                                                                            |
+| `notificationPollIntervalMs`    | `250`                                    | Base poll interval; doubles when idle or a handler fails, up to 5 s, resets when rows are delivered.                                                 |
 | `notificationPollBatchSize`     | `500`                                    | Maximum rows read per poll.                                                                                                                          |
 | `notificationRetentionMs`       | `86400000` (24 hours)                    | The backend deletes delivered notification rows older than this. `0` disables cleanup.                                                               |
 | `notificationCleanupIntervalMs` | `60000`                                  | Minimum gap between cleanup deletes.                                                                                                                 |
@@ -227,7 +227,7 @@ const backend = new SQLiteBackend({
 
 ### Redact secrets in logs
 
-`redactSecrets` defaults to `true`. It redacts bearer and Basic `Authorization` values, `password=`, `token=`, `api_key=`, and URL credentials in log errors and notification payloads. Metadata keys containing `password`, `secret`, `token`, `apiKey`, `auth`, or `credential` are replaced, and string values are capped at 10,000 characters.
+`redactSecrets` defaults to `true`. It redacts bearer and Basic `Authorization` values, `password=`, `token=`, `api_key=`, and URL credentials in log errors, notification payloads, and stored job `failReason` values. Metadata keys containing `password`, `secret`, `token`, `apiKey`, `auth`, or `credential` are replaced, and string values are capped at 10,000 characters.
 
 ```ts
 import { SQLiteBackend } from 'agenda-sqlite-backend';
@@ -260,7 +260,7 @@ const backend = new SQLiteBackend({
 });
 ```
 
-`notificationRetentionMs: 0` disables cleanup. Cleanup runs in every connected process: the first process usually does all the deleting, and the rest repeat an empty bounded delete. See [Security](#security) before changing the retention window.
+`notificationRetentionMs: 0` disables cleanup. Cleanup runs in every connected process, probe first: usually one process deletes a batch and the others probe and find nothing to delete. See [Security](#security) before changing the retention window.
 
 ### What enabling notifications costs (especially on Turso)
 
@@ -307,15 +307,16 @@ const agenda = new Agenda({
 
 Implements every method: `connect`, `queryJobs`, `getJobsOverview`, `getDistinctJobNames`, `getJobById`, `getQueueSize`, `removeJobs`, `saveJob`, `saveJobState`, `lockJob`, `unlockJob`, `unlockJobs`, `getNextJobToRun`, `disableJobs`, `enableJobs`, `purgeAllJobs`.
 
-| Topic       | Detail                                                                                                                                                                                 |
-| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Options     | `SQLiteJobRepositoryConfig` accepts `client`, `tableName`, `ensureSchema`, `sort`, and `maxQueryLimit`. `JobRepositoryOptions.lastModifiedBy` is also supported.                       |
-| `saveJob`   | Supports `unique`, `uniqueOpts.insertOnly`, `uniqueOpts.debounce`, and `type='single'`. Omitted `disabled` keeps the stored value; pass `disabled: false` to enable a job.             |
-| Persistence | `JobParameters` persisted. `unique`/`uniqueOpts` not persisted.                                                                                                                        |
-| `queryJobs` | Returns at most `maxQueryLimit` jobs per call. `limit` defaults to that cap; the backend clamps `skip` and negative values. `total` counts all matches, including rows beyond the cap. |
-| Locking     | Atomic SQLite `UPDATE ... WHERE ... RETURNING *`. No `SKIP LOCKED`.                                                                                                                    |
-| Writes      | `@libsql/client` does not support local concurrent writes; remote libsql serializes writes.                                                                                            |
-| `PRAGMA`    | The backend runs `PRAGMA busy_timeout` and `PRAGMA journal_mode=WAL` only for local `file:` clients; remote Turso rejects `PRAGMA` statements.                                         |
+| Topic       | Detail                                                                                                                                                                                                                                    |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Options     | `SQLiteJobRepositoryConfig` accepts `client`, `tableName`, `ensureSchema`, `sort`, `maxQueryLimit`, and `redactSecrets` (default `true`; redacts stored `failReason` values). `JobRepositoryOptions.lastModifiedBy` is also supported.    |
+| `saveJob`   | Supports `unique`, `uniqueOpts.insertOnly`, `uniqueOpts.debounce`, and `type='single'`. Omitted `disabled` keeps the stored value; pass `disabled: false` to enable a job.                                                                |
+| Persistence | `JobParameters` persisted. `unique`/`uniqueOpts` not persisted.                                                                                                                                                                           |
+| `queryJobs` | Returns at most `maxQueryLimit` jobs per call. `limit` defaults to that cap; the backend clamps `skip` and negative values. `total` counts all matches, including rows beyond the cap.                                                    |
+| Filters     | Empty `ids`/`names` match nothing, even beside a singular `id`/`name` (filters intersect). `removeJobs`/`disableJobs`/`enableJobs` with no criteria — including `data: {}` alone — change nothing; use `purgeAllJobs` to delete all jobs. |
+| Locking     | Atomic SQLite `UPDATE ... WHERE ... RETURNING *`. No `SKIP LOCKED`.                                                                                                                                                                       |
+| Writes      | `@libsql/client` does not support local concurrent writes; remote libsql serializes writes.                                                                                                                                               |
+| `PRAGMA`    | The backend runs `PRAGMA busy_timeout` and `PRAGMA journal_mode=WAL` only for local `file:` clients; remote Turso rejects `PRAGMA` statements.                                                                                            |
 
 ```ts
 import { createClient } from '@libsql/client';
@@ -342,7 +343,7 @@ await repository.disconnect();
 
 ### `SQLiteJobLogger`
 
-`SQLiteJobLogger` implements `JobLogger` against `agenda_logs`, with `log`, `getLogs`, and `clearLogs`. `JobLogQuery`: `jobId`, `jobName`, `level`, `event`, `from`, `to`, `limit`, `offset`, `sort`. `meta` is JSON text. `getLogs` caps `limit` at `1000` and clamps negative values.
+`SQLiteJobLogger` implements `JobLogger` against `agenda_logs`, with `log`, `getLogs`, and `clearLogs`. `JobLogQuery`: `jobId`, `jobName`, `level`, `event`, `from`, `to`, `limit`, `offset`, `sort`. `meta` is JSON text. `getLogs` caps `limit` at `1000` and clamps negative values. Empty `level`/`event` arrays match nothing.
 
 ```ts
 import { createClient } from '@libsql/client';
@@ -387,7 +388,9 @@ Polling is bounded:
 
 - One poll runs at a time.
 - Each read uses `LIMIT notificationPollBatchSize`.
-- Delivered rows older than `notificationRetentionMs` are deleted at most once per `notificationCleanupIntervalMs`.
+- `publish`/`publishState` before the first `connect()` throw instead of silently losing the notification.
+- A handler failure leaves the cursor in place and backs off, instead of resetting the poll delay.
+- Retention cleanup probes first, then deletes at most one batch per cleanup, at most once per `notificationCleanupIntervalMs`. Log retention does the same after a probe, at most one batch per `log()` call.
 - Malformed payloads emit `error` and do not reach subscribers.
 - Subscriptions survive `disconnect()`, and reconnect keeps the cursor so notifications published during an outage are delivered.
 
@@ -465,7 +468,7 @@ await backend.disconnect();
 - The backend accepts `authToken` only with `libsql:`, `https:`, or `wss:` URLs. It checks both `url` and `syncUrl`. It rejects `http:` and `ws:` so the token is never sent in cleartext.
 - The backend parameterizes all SQL values. It validates table names against `^[A-Za-z_][A-Za-z0-9_]*$` and quotes them.
 - The backend bounds reads. `queryJobs` caps page size, `getLogs` caps `limit`, and notification polling reads fixed batches.
-- The backend redacts and truncates logs and notification errors by default. Set `redactSecrets: false` only for trusted data.
+- The backend redacts and truncates logs, notification errors, and job `failReason` values by default. Set `redactSecrets: false` only for trusted data.
 - Notification rows expire after `notificationRetentionMs`. Keep the retention window longer than the longest worker outage you must tolerate; the backend never deletes undelivered rows inside the window.
 
 ## Schema exports

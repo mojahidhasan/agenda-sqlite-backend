@@ -24,8 +24,10 @@ function isSensitiveKey(key: string): boolean {
 }
 
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
-  [/(\bBearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]'],
-  [/(\bauthorization\s*:\s*)(?:(?:basic|digest|token|bearer)\s+)?[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]'],
+  [/(\bBearer\s+)[A-Za-z0-9._~+/=%-]+/gi, '$1[REDACTED]'],
+  [/(\bauthorization\s*:\s*)(?:(?:basic|digest|token|bearer)\s+)?[A-Za-z0-9._~+/=%-]+/gi, '$1[REDACTED]'],
+  [/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[REDACTED]'],
+  [/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED]'],
   [
     /((?<![A-Za-z0-9])(?:password|passwd|pwd|secret|token|api[_-]?key|authorization)\b"?\s*[:=]\s*(?:Bearer\s+)?)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
     '$1[REDACTED]',
@@ -77,13 +79,23 @@ function spend(text: string, budget: MetaBudget): string {
   return kept;
 }
 
+// Charge structural overhead (containers, keys) against the budget so that
+// shared-reference graphs of empty containers cannot expand unboundedly.
+function charge(amount: number, budget: MetaBudget): void {
+  budget.remaining = Math.max(0, budget.remaining - amount);
+}
+
 export function redactMeta(value: unknown, depth = 0, budget: MetaBudget = { remaining: MAX_META_CHARS }): unknown {
   // A marker would itself exceed the budget once the cap is spent.
   if (depth > MAX_META_DEPTH || budget.remaining <= 0) return '';
   if (typeof value === 'bigint') return spend(value.toString(), budget);
   if (typeof value === 'string') return spend(sanitizeText(value) ?? '', budget);
   if (Array.isArray(value)) {
-    const items = value.slice(0, MAX_META_ITEMS).map((item) => redactMeta(item, depth + 1, budget));
+    charge(2, budget);
+    const items = value.slice(0, MAX_META_ITEMS).map((item) => {
+      charge(1, budget);
+      return redactMeta(item, depth + 1, budget);
+    });
     if (value.length > MAX_META_ITEMS && budget.remaining >= 11) {
       items.push('[Truncated]');
       budget.remaining -= 11;
@@ -97,15 +109,17 @@ export function redactMeta(value: unknown, depth = 0, budget: MetaBudget = { rem
   if (value instanceof Date) return spend(value.toISOString(), budget);
   if (value instanceof Error) return redactMeta({ name: value.name, message: value.message }, depth, budget);
   if (value instanceof Map) {
+    charge(2, budget);
     const entries = head(value.entries(), MAX_META_ITEMS + 1);
-    const result: unknown[] = entries
-      .slice(0, MAX_META_ITEMS)
-      .map(([key, item]) => [
+    const result: unknown[] = entries.slice(0, MAX_META_ITEMS).map(([key, item]) => {
+      charge(2, budget);
+      return [
         redactMeta(key, depth + 1, budget),
         typeof key === 'string' && isSensitiveKey(key)
           ? spend('[REDACTED]', budget)
           : redactMeta(item, depth + 1, budget),
-      ]);
+      ];
+    });
     if (entries.length > MAX_META_ITEMS && budget.remaining >= 11) {
       result.push('[Truncated]');
       budget.remaining -= 11;
@@ -114,12 +128,33 @@ export function redactMeta(value: unknown, depth = 0, budget: MetaBudget = { rem
   }
   if (value instanceof Set) return redactMeta(head(value, MAX_META_ITEMS + 1), depth, budget);
 
-  const entries = Object.entries(value);
+  charge(2, budget);
   const result: Record<string, unknown> = {};
-  for (const [key, item] of entries.slice(0, MAX_META_ITEMS)) {
-    result[key] = isSensitiveKey(key) ? spend('[REDACTED]', budget) : redactMeta(item, depth + 1, budget);
+  let processed = 0;
+  let truncated = false;
+  for (const key in value as Record<string, unknown>) {
+    if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+    processed++;
+    if (processed > MAX_META_ITEMS) {
+      truncated = true;
+      break;
+    }
+    charge(key.length + 3, budget);
+    const redactedValue = isSensitiveKey(key)
+      ? spend('[REDACTED]', budget)
+      : redactMeta((value as Record<string, unknown>)[key], depth + 1, budget);
+    if (key === '__proto__') {
+      Object.defineProperty(result, key, {
+        value: redactedValue,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      result[key] = redactedValue;
+    }
   }
-  if (entries.length > MAX_META_ITEMS && budget.remaining >= 4) {
+  if (truncated && budget.remaining >= 4) {
     result.__truncated__ = true;
     budget.remaining -= 4;
   }

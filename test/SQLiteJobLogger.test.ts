@@ -168,6 +168,12 @@ describe('SQLiteJobLogger', () => {
 
     expect((await logger.getLogs({ jobName: '' })).total).toBe(0);
     expect((await logger.getLogs({ jobId: '' })).total).toBe(0);
+    expect((await logger.getLogs({ level: '' as never })).total).toBe(0);
+    expect((await logger.getLogs({ event: '' as never })).total).toBe(0);
+    expect((await logger.getLogs({ level: [] })).total).toBe(0);
+    expect((await logger.getLogs({ event: [] })).total).toBe(0);
+    expect(await logger.clearLogs({ level: [] })).toBe(0);
+    expect((await logger.getLogs()).total).toBe(1);
   });
 
   it('keeps page and total from the same read', async () => {
@@ -352,6 +358,87 @@ describe('SQLiteJobLogger', () => {
     const result = await retaining.getLogs();
     expect(result.total).toBe(1);
     expect(result.entries[0].jobName).toBe('new');
+  });
+
+  it('deletes at most one batch of expired logs per log call', async () => {
+    await logger.log({ timestamp: new Date(), level: 'info', event: 'start', jobName: 'seed', message: 'seed' });
+    const oldTimestamp = Date.now() - 60000;
+    await sqlite.client.execute({
+      sql: `WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 1500)
+        INSERT INTO agenda_logs (id, timestamp, level, event, job_name, message)
+        SELECT 'old-' || n, ?, 'info', 'start', 'old', 'old' FROM seq`,
+      args: [oldTimestamp],
+    });
+    const countOld = async () => {
+      const result = await sqlite.client.execute("SELECT COUNT(*) as count FROM agenda_logs WHERE job_name = 'old'");
+      return Number(result.rows[0]?.count);
+    };
+    expect(await countOld()).toBe(1500);
+
+    let deletes = 0;
+    let probes = 0;
+    const base = sqlite.client;
+    const wrapped = {
+      execute: async (statement: { sql: string } | string) => {
+        const sql = typeof statement === 'string' ? statement : statement.sql;
+        const upper = sql.trim().toUpperCase();
+        if (upper.startsWith('DELETE')) deletes++;
+        else if (upper.startsWith('SELECT 1 FROM')) probes++;
+        return base.execute(statement as never);
+      },
+    } as unknown as Client;
+    const retaining = new SQLiteJobLogger({
+      client: wrapped,
+      tableName: 'agenda_logs',
+      ensureSchema: false,
+      retentionMs: 1,
+      cleanupIntervalMs: 0,
+    });
+
+    await retaining.log({ timestamp: new Date(), level: 'info', event: 'start', jobName: 'fresh', message: 'fresh' });
+    expect(probes).toBe(1);
+    expect(deletes).toBe(1);
+    expect(await countOld()).toBe(1000);
+
+    for (let i = 0; i < 4; i++) {
+      await retaining.log({ timestamp: new Date(), level: 'info', event: 'start', jobName: 'fresh', message: 'fresh' });
+    }
+    expect(await countOld()).toBe(0);
+  });
+
+  it('skips DELETE when no log is expired', async () => {
+    await logger.log({ timestamp: new Date(), level: 'info', event: 'start', jobName: 'seed', message: 'seed' });
+    const now = Date.now();
+    for (let i = 0; i < 3; i++) {
+      await sqlite.client.execute({
+        sql: 'INSERT INTO agenda_logs (id, timestamp, level, event, job_name, message) VALUES (?, ?, ?, ?, ?, ?)',
+        args: [`fresh-${i}`, now, 'info', 'start', 'fresh', 'fresh'],
+      });
+    }
+
+    let deletes = 0;
+    let probes = 0;
+    const base = sqlite.client;
+    const wrapped = {
+      execute: async (statement: { sql: string } | string) => {
+        const sql = typeof statement === 'string' ? statement : statement.sql;
+        const upper = sql.trim().toUpperCase();
+        if (upper.startsWith('DELETE')) deletes++;
+        else if (upper.startsWith('SELECT 1 FROM')) probes++;
+        return base.execute(statement as never);
+      },
+    } as unknown as Client;
+    const retaining = new SQLiteJobLogger({
+      client: wrapped,
+      tableName: 'agenda_logs',
+      ensureSchema: false,
+      retentionMs: 1000,
+      cleanupIntervalMs: 0,
+    });
+
+    await retaining.log({ timestamp: new Date(), level: 'info', event: 'start', jobName: 'fresh', message: 'fresh' });
+    expect(probes).toBe(1);
+    expect(deletes).toBe(0);
   });
 
   it('does not fail log when retention cleanup fails', async () => {

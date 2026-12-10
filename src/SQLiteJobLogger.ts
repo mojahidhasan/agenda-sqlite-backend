@@ -90,13 +90,16 @@ export class SQLiteJobLogger implements JobLogger {
     if (now - this.lastCleanupAt < this.cleanupIntervalMs) return;
     this.lastCleanupAt = now;
 
-    for (;;) {
-      const result = await this.client.execute({
-        sql: `DELETE FROM ${this.table} WHERE id IN (SELECT id FROM ${this.table} WHERE timestamp < ? ORDER BY timestamp LIMIT 500)`,
-        args: [now - this.retentionMs],
-      });
-      if (result.rowsAffected < 500) break;
-    }
+    const cutoff = now - this.retentionMs;
+    const probe = await this.client.execute({
+      sql: `SELECT 1 FROM ${this.table} WHERE timestamp < ? LIMIT 1`,
+      args: [cutoff],
+    });
+    if (probe.rows.length === 0) return;
+    await this.client.execute({
+      sql: `DELETE FROM ${this.table} WHERE id IN (SELECT id FROM ${this.table} WHERE timestamp < ? ORDER BY timestamp LIMIT 500)`,
+      args: [cutoff],
+    });
   }
 
   async getLogs(query?: JobLogQuery): Promise<JobLogQueryResult> {
@@ -161,19 +164,27 @@ export class SQLiteJobLogger implements JobLogger {
       conditions.push('job_name = ?');
       params.push(query.jobName);
     }
-    if (query.level) {
+    if (query.level !== undefined) {
       if (Array.isArray(query.level)) {
-        conditions.push(`level IN (${query.level.map(() => '?').join(',')})`);
-        params.push(...query.level);
+        if (query.level.length === 0) {
+          conditions.push('1 = 0');
+        } else {
+          conditions.push(`level IN (${query.level.map(() => '?').join(',')})`);
+          params.push(...query.level);
+        }
       } else {
         conditions.push('level = ?');
         params.push(query.level);
       }
     }
-    if (query.event) {
+    if (query.event !== undefined) {
       if (Array.isArray(query.event)) {
-        conditions.push(`event IN (${query.event.map(() => '?').join(',')})`);
-        params.push(...query.event);
+        if (query.event.length === 0) {
+          conditions.push('1 = 0');
+        } else {
+          conditions.push(`event IN (${query.event.map(() => '?').join(',')})`);
+          params.push(...query.event);
+        }
       } else {
         conditions.push('event = ?');
         params.push(query.event);

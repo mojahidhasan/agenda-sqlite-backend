@@ -1,5 +1,11 @@
 node_modules/
 dist/
+# All dotfiles and dot-directories, except tracked essentials
+.*
+!.gitignore
+!.prettierignore
+!.prettierrc.json
+!.github/
 *.tsbuildinfo
 .env
 .env.*
@@ -7,8 +13,17 @@ dist/
 coverage/
 verify/
 .100x/
+.superpowers/
 .unslop/
 IMPLEMENTATION_PLAN.md
 tasks/
 *.plan.md
 docs/superpowers/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.tgz
+*.log

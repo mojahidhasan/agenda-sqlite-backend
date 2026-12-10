@@ -69,6 +69,7 @@ describe('SQLiteBackend', () => {
     await backend.connect();
 
     const channel = backend.notificationChannel as SQLiteNotificationChannel;
+    await channel.connect();
     await channel.publishState({
       type: 'start',
       jobId: toJobId('job-1'),
@@ -84,6 +85,12 @@ describe('SQLiteBackend', () => {
   it('rejects client combined with url or authToken', () => {
     expect(() => new SQLiteBackend({ client: sqlite.client, url: 'file:./x.db' })).toThrow(/not both/);
     expect(() => new SQLiteBackend({ client: sqlite.client, authToken: 'secret' })).toThrow(/not both/);
+  });
+
+  it('rejects client combined with libsql config options', () => {
+    expect(() => new SQLiteBackend({ client: sqlite.client, syncUrl: 'https://example.com' })).toThrow(/not both/);
+    expect(() => new SQLiteBackend({ client: sqlite.client, timeout: 1000 })).toThrow(/not both/);
+    expect(() => new SQLiteBackend({ client: sqlite.client, syncUrl: undefined })).not.toThrow();
   });
 
   it('rejects auth tokens over plaintext URLs', () => {
@@ -146,5 +153,72 @@ describe('SQLiteBackend', () => {
       disableNotifications: true,
     });
     expect(backend.notificationChannel).toBe(channel);
+  });
+
+  it('redacts failReason in repository by default and stores verbatim with redactSecrets: false', async () => {
+    const secret = 'connect failed postgres://user:hunter2@db/x password=swordfish';
+    const makeJob = (name: string, failReason: string) => ({
+      name,
+      priority: 0,
+      nextRunAt: new Date('2026-01-01T00:00:00.000Z'),
+      type: 'normal' as const,
+      data: { hello: 'world' },
+      failReason,
+    });
+
+    const backend = new SQLiteBackend({ client: sqlite.client });
+    await backend.connect();
+    const saved = await backend.repository.saveJob(makeJob('backend-fail-redact', secret), undefined);
+    await backend.repository.saveJobState({ ...saved, failReason: secret }, undefined);
+    const redacted = (await backend.repository.getJobById(saved._id!.toString()))!.failReason;
+    expect(redacted).toContain('[REDACTED]');
+    expect(redacted).not.toContain('hunter2');
+    expect(redacted).not.toContain('swordfish');
+    await backend.disconnect();
+
+    const plainBackend = new SQLiteBackend({ client: sqlite.client, redactSecrets: false });
+    await plainBackend.connect();
+    const plainSaved = await plainBackend.repository.saveJob(makeJob('backend-fail-plain', secret), undefined);
+    await plainBackend.repository.saveJobState({ ...plainSaved, failReason: secret }, undefined);
+    expect((await plainBackend.repository.getJobById(plainSaved._id!.toString()))!.failReason).toBe(secret);
+    await plainBackend.disconnect();
+  });
+
+  it('does not rewire or disconnect an external SQLiteNotificationChannel', async () => {
+    const externalSqlite = await mockSQLite();
+    const channel = new SQLiteNotificationChannel({
+      client: externalSqlite.client,
+      tableName: 'agenda_notifications_external',
+      pollIntervalMs: 60_000,
+    });
+    const backend = new SQLiteBackend({ client: sqlite.client, notificationChannel: channel });
+    try {
+      await channel.connect();
+      await backend.connect();
+
+      await channel.publishState({
+        type: 'start',
+        jobId: toJobId('job-1'),
+        jobName: 'test',
+        timestamp: new Date(),
+      });
+
+      const externalRows = await externalSqlite.client.execute('SELECT payload FROM agenda_notifications_external');
+      expect(externalRows.rows).toHaveLength(1);
+
+      const backendTables = await sqlite.client.execute({
+        sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+        args: ['agenda_notifications_external'],
+      });
+      expect(backendTables.rows).toHaveLength(0);
+
+      const stateBefore = channel.state;
+      expect(stateBefore).toBe('connected');
+      await backend.disconnect();
+      expect(channel.state).toBe(stateBefore);
+    } finally {
+      await channel.disconnect();
+      await externalSqlite.disconnect();
+    }
   });
 });

@@ -66,7 +66,7 @@ Always:
 Never:
 
 - Put tokens, API keys, or secrets in source, tests, docs, logs, or git history.
-- Commit `dist/`, `node_modules/`, `.env`, logs, or temporary scripts.
+- Commit `dist/`, `node_modules/`, `.env`, logs, database files, pack artifacts, or temporary scripts.
 - Disable or delete a failing test to make the suite green.
 - Add authentication or tenant isolation to this library. It is trusted-caller only.
 
@@ -92,7 +92,7 @@ Loop: understand → decide → slice → test → review → ship.
 
 - Parameterize every SQL value. Table names must pass `assertTableName()` and be quoted.
 - Keep reads bounded: `queryJobs` honors `maxQueryLimit`; `getLogs` clamps `limit`/`offset`; polling uses a fixed batch.
-- Keep `redactSecrets` enabled by default in the logger and notification channel.
+- Keep `redactSecrets` enabled by default for repository `failReason` storage, the logger, and the notification channel.
 - `authToken` requires a secure URL for both `url` and `syncUrl`: `libsql:`, `https:`, or `wss:`.
 - Remote libsql clients reject local `PRAGMA`. Run `PRAGMA` only when `client.protocol === 'file'`.
 - Use `libsql://`, not `turso://`; `@libsql/client` rejects `turso:`.
@@ -106,7 +106,7 @@ Loop: understand → decide → slice → test → review → ship.
 - Retention deletes only delivered rows (`id <= cursor`) and runs after delivery.
 - Polling cursor initializes once; reconnect preserves pending notifications and subscribers.
 - Poll failures emit `error` and trigger reconnect.
-- Empty `ids`/`names` filters match nothing.
+- Empty `ids`/`names` filters match nothing, even beside a singular `id`/`name` filter.
 - `saveJob` with a vanished `_id` returns the original job without inserting a duplicate.
 - Stale locks are reclaimed even when `nextRunAt` is null or in the future.
 - `getQueueSize` uses strict `< now`.
@@ -115,13 +115,13 @@ Loop: understand → decide → slice → test → review → ship.
 
 ## Change map
 
-| Change                     | Touch these files                                                                       |
-| -------------------------- | --------------------------------------------------------------------------------------- |
-| New backend option         | `src/types.ts`, `src/SQLiteBackend.ts`, consuming class, `README.md`, tests             |
-| Schema change              | `src/schema.ts`, `SQLiteJobRepository.connect()`, `test/schema.test.ts`, `CHANGELOG.md` |
-| Notification change        | `src/SQLiteNotificationChannel.ts`, notification tests, `README.md`                     |
-| Logger or redaction change | `src/SQLiteJobLogger.ts`, `src/redact.ts`, logger tests                                 |
-| Public export change       | `src/index.ts`, `README.md`, `CHANGELOG.md`                                             |
+| Change                     | Touch these files                                                                                       |
+| -------------------------- | ------------------------------------------------------------------------------------------------------- |
+| New backend option         | `src/types.ts`, `src/SQLiteBackend.ts`, consuming class, `README.md`, tests                             |
+| Schema change              | `src/schema.ts`, `SQLiteJobRepository.connect()`, `test/schema.test.ts`, `CHANGELOG.md`                 |
+| Notification change        | `src/SQLiteNotificationChannel.ts`, notification tests, `README.md`                                     |
+| Logger or redaction change | `src/SQLiteJobLogger.ts`, `src/redact.ts`, `src/SQLiteJobRepository.ts` (failReason only), logger tests |
+| Public export change       | `src/index.ts`, `README.md`, `CHANGELOG.md`                                                             |
 
 ## Validation by change type
 

@@ -86,7 +86,7 @@ Fill in `.github/PULL_REQUEST_TEMPLATE.md`. Include:
 - Compatibility notes if behavior differs from Agenda's official backends.
 - A changelog entry for user-visible changes.
 
-Keep the pull request small. Do not commit `dist/`, `node_modules/`, `.env`, logs, temporary scripts, or generated output.
+Keep the pull request small. Do not commit `dist/`, `node_modules/`, `.env`, logs, database files, pack artifacts, temporary scripts, or generated output.
 
 Maintainers will review the change. Respond to feedback by pushing new commits to your branch. A maintainer merges the pull request.
 
@@ -100,7 +100,7 @@ Reviewers check that:
 - No secrets appear in source, tests, docs, or logs.
 - `authToken` remains restricted to secure URLs for both `url` and `syncUrl`.
 - Local `PRAGMA` statements remain limited to `file:` clients.
-- Redaction stays on by default for logs and notification errors.
+- Redaction stays on by default for logs, notification errors, and stored job `failReason` values.
 - The library remains trusted-caller only.
 
 ## Conduct and security

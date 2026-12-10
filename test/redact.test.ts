@@ -9,9 +9,11 @@ describe('redactMeta', () => {
   it('keeps one character budget across all metadata fields', () => {
     const result = redactMeta({ first: 'x'.repeat(6000), second: 'y'.repeat(6000) }) as Record<string, unknown>;
 
+    // Keys and container structure charge the budget too (19 chars here),
+    // so leaf characters total 10000 minus that overhead.
     expect(result.first).toHaveLength(6000);
-    expect(result.second).toHaveLength(4000);
-    expect((result.first as string).length + (result.second as string).length).toBe(10000);
+    expect(result.second).toHaveLength(3981);
+    expect((result.first as string).length + (result.second as string).length).toBe(9981);
   });
 
   it('never spends the budget on truncation markers after a long field', () => {
@@ -154,6 +156,52 @@ describe('redactMeta', () => {
     expect(set.pulled).toBeLessThanOrEqual(101);
   });
 
+  it('bounds shared-reference DAG metadata by the budget', () => {
+    let shared: unknown = {};
+    for (let i = 0; i < 20; i++) shared = { a: shared, b: shared };
+
+    const start = Date.now();
+    const result = redactMeta(shared);
+    const elapsed = Date.now() - start;
+
+    expect(elapsed).toBeLessThan(500);
+    expect(JSON.stringify(result).length).toBeLessThan(20000);
+  });
+
+  it('pulls plain-object metadata lazily', () => {
+    let pulls = 0;
+    const value: Record<string, unknown> = {};
+    for (let i = 0; i < 5000; i++) {
+      Object.defineProperty(value, `k${i}`, {
+        enumerable: true,
+        get() {
+          pulls++;
+          return i;
+        },
+      });
+    }
+
+    const result = redactMeta(value) as Record<string, unknown>;
+
+    expect(pulls).toBeLessThanOrEqual(101);
+    expect(Object.keys(result)).toHaveLength(101);
+    expect(result.__truncated__).toBe(true);
+  });
+
+  it('keeps __proto__ keys as own properties without polluting prototypes', () => {
+    const meta = JSON.parse('{"__proto__":{"polluted":1,"password":"hunter2"},"ok":2}') as unknown;
+    const result = redactMeta(meta);
+    const json = JSON.stringify(result);
+    const parsed = JSON.parse(json) as Record<string, unknown>;
+
+    expect(Object.prototype.hasOwnProperty.call(result, '__proto__')).toBe(true);
+    expect(json).toContain('"__proto__"');
+    expect(parsed.ok).toBe(2);
+    expect(parsed['__proto__']).toEqual({ polluted: 1, password: '[REDACTED]' });
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect((Object.prototype as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
   it('redacts plural sensitive keys', () => {
     expect(redactMeta({ TOKENS: 'a', SECRETS: 'b', CREDENTIALS: 'c', PASSWORDS: 'd', API_KEYS: 'e' })).toEqual({
       TOKENS: '[REDACTED]',
@@ -171,6 +219,29 @@ describe('redactMeta', () => {
 
   it('redacts secrets in JSON-shaped text', () => {
     expect(sanitizeText('{"password":"hunter2","apiKey":"xyz"}')).toBe('{"password":[REDACTED],"apiKey":[REDACTED]}');
+  });
+
+  it('redacts a standalone JWT after token', () => {
+    const jwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIn0.signaturepart123';
+    expect(sanitizeText(`auth failed token ${jwt}`)).toBe('auth failed token [REDACTED]');
+  });
+
+  it('keeps ordinary eyJ words that are not a full JWT shape', () => {
+    expect(sanitizeText('eyJhbGci is just a word')).toBe('eyJhbGci is just a word');
+    expect(sanitizeText('eyJ.only.two')).toBe('eyJ.only.two');
+  });
+
+  it('redacts an AWS-style access key in a sentence', () => {
+    expect(sanitizeText('the key AKIAIOSFODNN7EXAMPLE leaked')).toBe('the key [REDACTED] leaked');
+  });
+
+  it('fully redacts a Bearer token containing %', () => {
+    const result = sanitizeText('Bearer abc%def%ghi123');
+
+    expect(result).toBe('Bearer [REDACTED]');
+    expect(result).not.toContain('def');
+    expect(result).not.toContain('ghi123');
+    expect(sanitizeText('Authorization: abc%def%ghi123')).toBe('Authorization: [REDACTED]');
   });
 
   it('never exceeds the text cap', () => {

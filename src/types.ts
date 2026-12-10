@@ -12,6 +12,7 @@ export interface SQLiteJobRepositoryConfig {
   ensureSchema?: boolean;
   sort?: SQLiteSort;
   maxQueryLimit?: number;
+  redactSecrets?: boolean;
 }
 
 export interface SQLiteBackendConfig extends Omit<Config, 'url' | 'authToken'> {
